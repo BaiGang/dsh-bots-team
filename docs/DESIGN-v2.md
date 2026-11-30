@@ -42,6 +42,23 @@ leave the rest to the deployment:
    every interrupted ticket a note that says where its directory is and that the
    Host restarted.
 
+## How it is wired
+
+- `acceptTrigger` is the only intake and the only place the gate runs; it records
+  every event, refused or not, in a bounded trigger log.
+- `transition` is the only writer of a ticket's status. It refuses to leave a
+  terminal state unless a person asks for it explicitly (`stop`, `retry`), so a
+  late watcher cannot overwrite a decision.
+- `dispatch` claims the ticket inside a mutation, creates the directory, and hands
+  it over; a claim that cannot start is reverted to `queued` and queued as an
+  effect.
+- `runEffects` is the pump: due effects run, failures back off up to a minute, and
+  success removes the record. `op: runEffects` exposes one pass for tests and for
+  a caller that wants to force it.
+- The HTTP surface keeps `assignmentId` as an alias for `ticketId`, and answers
+  carry both `ticket` and `assignment`, so the vocabulary can move without a
+  breaking change for an older panel.
+
 ## What is intentionally not here
 
 - **No per-ticket Session.** Bots keep one conversation each; a ticket is a unit

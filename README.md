@@ -45,43 +45,39 @@ The whole team lives in **one Workspace** — the roster's own directory — so 
 * **Plain-text persistence** — The same instructions are written to `<bot-folder>/AGENTS.md`, making them readable, diffable, and editable on disk.
 * **Dedicated output folders** — Each bot keeps `bots/<id>/` for the files it produces; the plugin includes this path in its persona.
 
-## How Work Gets Handed Out
+## How Work Moves: Intake, Tickets, Reports
 
-The chief of staff is the dispatcher: you ask it once and the work goes out.
+Every unit of work is a **ticket**, whether it came from the chief or from a
+trigger. One intake path, one lifecycle, one place to look.
 
-1. The chief calls `team_assign` with one assignment per named bot. Because the call comes from the chief, it **delivers immediately** — the tool answers `dispatched`, and each task lands in the target bot's Session as a user message attributed to this plugin.
-2. When that bot returns to idle, the assignment settles and the panel updates.
+1. **Intake.** `team_assign` (the chief's own call delivers immediately; any other
+   Session only proposes) or a **trigger** — `POST /bots-team/api/triggers`, which
+   is what a webhook, a schedule or another agent uses. Both land in the same
+   ticket queue.
+2. **Gate.** A trigger passes a deterministic policy: a source can be switched
+   off, a non-empty actor list refuses strangers, and every refusal is logged with
+   its reason. `ask` holds the ticket for you; `auto` dispatches it on arrival.
+   Each ticket keeps the policy version it was accepted under.
+3. **Threads.** A ticket belongs to a thread (`threadKey`). A second message on a
+   live thread extends it; on a finished thread it resumes it, so "and also fix
+   the copy" never opens a second ticket.
+4. **Assignment.** Dispatch hands the ticket to its bot with its own directory,
+   `work/<bot>/<ticket>/`, named in the task text. The bot works in its own
+   conversation, not a new Session per ticket.
+5. **Reports.** `team_report` lets the bot say `progress`, `waiting`, `ready`,
+   `blocked`, `failed` or `dropped`. The panel derives the stage from that plus
+   the lifecycle status — queued, working, awaiting review, blocked, failed, done,
+   stopped — and never stores it twice.
+6. **Durability.** If a delivery cannot start, the ticket is held and retried on a
+   timer with exponential backoff instead of failing work you would have to file
+   again. A ticket interrupted by a Host restart gets a recovery note that names
+   its directory.
 
-Every other Session — this chat, another window, a subagent — is not the chief. Its `team_assign` only **records a proposal**: the Team panel queues it, the sidebar entry shows a count badge, and a small pill follows you across panels. Your click, or **Dispatch all** for the whole queue, is what sends it.
-
-You can also dispatch to one bot yourself: select it, click **Assign a task**, and enter the prompt.
-
-If a delivery cannot start — usually because the bot has no Session yet — the item stays in the queue with the failure reason and a **Retry** button instead of disappearing silently.
-
-**Unattended mode** (`unattended: true`) widens that: every caller delivers, not just the chief. The panel displays the active mode, so it is always clear which behaviour is in force.
-
-## Mini Super-agent: Triggers, Policy, Tickets
-
-Beyond the roster, the plugin carries a small version of the Super-agent idea, so
-work can arrive by itself and be authorized before it starts. The design note is
+The design note, including what is deliberately left out, is
 [`docs/DESIGN-v2.md`](docs/DESIGN-v2.md).
 
-- **Triggers.** `POST /bots-team/api/triggers` (or the `team_trigger` tool) is the
-  only intake. A trigger is attributed to a thread (`threadKey`), and a second
-  trigger on that thread either extends the live ticket or resumes an ended one.
-- **Policy.** One policy record decides which sources are on and which actors may
-  originate work. Each ticket keeps the policy version it was accepted under; a
-  change is recorded, never retroactive. `ask` holds every ticket for a person,
-  `auto` dispatches on arrival.
-- **Tickets.** Assignments are tickets: they carry `threadKey`, `actor`, `basis`,
-  `dir` and a `report`. The stage is derived, never stored twice:
-  `queued → working → awaiting-review | blocked | failed → done | cancelled`.
-- **Reports.** `team_report` lets the bot say `progress`, `waiting`, `ready`,
-  `blocked`, `failed` or `dropped`; the panel shows the stage that produces.
-- **Isolation and durability.** Each ticket gets `work/<bot>/<ticket>/` and is told
-  so in its task. A delivery that cannot start is queued as an effect with
-  backoff instead of failing the work, and an interrupted ticket gets a recovery
-  note on the next activation.
+**Unattended mode** (`unattended: true`) widens the delivery rule: every caller
+delivers, not just the chief. The panel displays the active mode.
 
 ## Features
 
@@ -96,7 +92,11 @@ work can arrive by itself and be authorized before it starts. The design note is
 * **Start a bot over** — Archives a bot's current conversation and clears its binding so the next message opens a fresh Session in the team Workspace; the archived conversation remains recoverable in the session archive.
 * **Agent-manageable** — Built-in agent tools let any DSH chat hire, brief, or fire bots conversationally.
 * **Theme-aware UI** — Every color comes from a DSH theme token, keeping the panel legible in both light and dark modes.
-* **Batch dispatch** — **Dispatch all** sends every waiting proposal in one click; failed rows remain in place with their reason and a **Retry** button.
+* **Tickets, not just tasks** — Every piece of work is a ticket with a thread, an author, the policy version it was accepted under, its own directory, and a stage derived from the bot's report.
+* **Triggers with a policy gate** — Webhooks, schedules and other agents POST to `/bots-team/api/triggers`; a deterministic policy decides whether that becomes a ticket, extends one, or is refused (and why).
+* **Bots report their own progress** — `team_report` moves a ticket to awaiting review, blocked or failed, so the panel shows what the work needs instead of guessing from "is it idle".
+* **Durable delivery** — A ticket that cannot be delivered is held and retried with backoff; nothing is silently lost, and a Host restart hands interrupted tickets back with a recovery note.
+* **Batch dispatch** — **Dispatch all** sends every waiting proposal in one click; failed or held rows stay visible with their reason and a **Retry** button.
 * **Bilingual UI** — Supports English and Simplified Chinese (`简体中文`), automatically matching your DSH locale.
 
 ## Team Recipes
@@ -173,9 +173,10 @@ Other agents in DSH can inspect and manage your roster programmatically:
 
 ## Data & Storage
 
-* **Roster manifest:** `$DSH_HOME/bots-team/team.json` (defaults to `~/.dsh/bots-team/team.json`), which also stores the last 100 assignment records.
+* **Roster manifest:** `$DSH_HOME/bots-team/team.json` (defaults to `~/.dsh/bots-team/team.json`). One file holds the roster, the policy, the last 100 tickets, the last 20 deliveries, and the last 200 trigger records.
 * **Team Workspace:** The roster directory itself is registered as a single Workspace named **Bot team**; every bot conversation is a Session inside it, titled with the bot's name.
 * **Bot workspaces:** `$DSH_HOME/bots-team/bots/<bot-id>/`, each containing `AGENTS.md` and a `.git` root marker.
+* **Ticket directories:** `$DSH_HOME/bots-team/work/<bot-id>/<ticket-id>/`, created before delivery and named in the task text so two tickets cannot overwrite each other.
 * **API transport:** The browser panel communicates with the host backend over the loopback endpoint `/bots-team/api`.
 
 **Safe deletion:** Firing or deleting a bot only removes its entry from `team.json`. Its workspace folder, files, and DSH Session remain untouched on disk for recovery.
@@ -184,11 +185,12 @@ Other agents in DSH can inspect and manage your roster programmatically:
 
 | Path | Purpose |
 | --- | --- |
-| [`index.js`](index.js) | **Host backend:** Roster store, workspace/`AGENTS.md` provisioning, `/bots-team/api` routes, and agent tools. |
+| [`index.js`](index.js) | **Host backend:** roster store, ticket intake and lifecycle, workspace/`AGENTS.md` provisioning, `/bots-team/api` routes, the effect pump, and eight agent tools. |
 | [`client.js`](client.js) | **Browser client:** Registers the `sidebar.panellist` icon, the `main` panel, and the `shell.overlay` notice through one `__ModuleLoader__` factory. |
 | [`cordis.patch.yml`](cordis.patch.yml) | Bundle patch that registers the host plugin row. |
 | [`locale/`](locale/) | Localized plugin metadata (titles, descriptions, and detail doc paths). |
 | [`docs/DETAIL.md`](docs/DETAIL.md) | Plugin overview displayed inside the DSH Plugin Manager. |
+| [`docs/DESIGN-v2.md`](docs/DESIGN-v2.md) | The mini Super-agent design: what each pillar does, and what is deliberately left out. |
 | [`assets/`](assets/) | Storefront tile (`icon-180.png`) and its SVG source (`tile.svg`). |
 | [`icon.svg`](icon.svg) | Plugin icon, resolved through the `./icon` export. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Every released version with the notes that shipped with it. |
@@ -208,14 +210,18 @@ The suite drives the served handler through mocked Node request/response pairs (
 
 ## Known Limitations
 
-* **One shared working directory:** Every bot Session runs in the roster directory; if a bot changes its own working directory, it leaves the group.
+* **One conversation per bot:** A ticket gets its own directory, but not its own Session — the bot works inside its single conversation. Splitting Sessions per ticket is the official prototype's model, and it conflicts with talking to a teammate.
+* **One shared working directory:** Every bot Session runs in the roster directory; if a bot changes its own working directory, it leaves the group. Ticket directories are created by the plugin, not by git worktrees.
+* **The gate is deterministic:** Policy checks sources, actors and mode. There is no second model call assessing whether a request deserves work; that judgement stays with you and the chief.
+* **No channel write-back:** The panel is the reply surface. Posting a result back to the GitHub issue or chat that triggered it is the source's job, not the plugin's.* **Stopping closes the ticket, not the turn:** **Stop** ends the ticket; a turn the bot is already running finishes in its conversation.
+* **No channel write-back:** The panel is the reply surface. Posting a result back to the GitHub issue or chat that triggered it is the source's job, not the plugin's.
 * **Requires HTTP loopback:** Desktop shells serving the UI over `file://` cannot reach `/bots-team/api` (the panel displays an explicit notice in this environment).
 * **Profile-scoped:** One roster is shared across the active DSH profile rather than scoped per project.
 * **Single thread per bot:** Each bot keeps one conversation. **Start a new conversation** archives it and opens a fresh one; forking still happens from the main session list.
 * **Shared model config:** Bots inherit the active profile's model; per-bot model overrides are not yet supported.
 * **Firing does not archive:** Removing a bot leaves its Session in DSH's list. Only **Start a new conversation** archives a Session, and the archive is recoverable.
 * **Older conversations stay put:** A Session created before the shared Workspace keeps its own working directory and cannot join the group.
-* **A bot needs a conversation before dispatch:** The panel creates and binds one on the first dispatch. If that fails, the queue keeps the row with the reason and a **Retry** button.
+* **A bot needs a conversation before dispatch:** The panel creates and binds one on the first dispatch. If that fails, the ticket is held and retried with backoff; the row keeps the reason and a **Retry** button.
 * **Completion is polled, not pushed:** The panel detects a finished assignment on its next refresh and shows a brief notice; notifications outside the panel are not yet supported.
 
 ## License

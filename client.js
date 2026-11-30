@@ -32,7 +32,6 @@ window.__ModuleLoader__.load({
       edit: 'Edit',
       open: 'Open chat',
       openHint: 'Open this bot in the full conversation',
-      delete: 'Delete bot',
       deleteConfirm: 'Remove this bot from the team? Its folder and files stay on disk.',
       cancel: 'Cancel',
       save: 'Save',
@@ -53,8 +52,6 @@ window.__ModuleLoader__.load({
       send: 'Send',
       working: 'Working…',
       idle: 'Idle',
-      folder: 'Folder',
-      session: 'Session',
       notStarted: 'Not started',
       loading: 'Loading the team…',
       failed: 'Could not load the team',
@@ -62,8 +59,6 @@ window.__ModuleLoader__.load({
       sendFailed: 'Message not sent',
       createFailed: 'Could not create the bot',
       offline: 'The roster endpoint did not answer. The Team panel needs the Host plugin; reload after it is enabled.',
-      you: 'You',
-      bot: 'Bot',
       restart: 'Start a new conversation',
       restartHint: 'Archives the current conversation and starts fresh in the team workspace.',
       restarted: '{name} will start a new conversation',
@@ -99,9 +94,6 @@ window.__ModuleLoader__.load({
       dismissedMany: '{n} proposals dismissed',
       noticePill: '{n} proposals waiting',
       noticePillOne: '1 proposal waiting',
-      review: 'Review',
-      pendingMany: '{n} proposals to confirm',
-      pendingOne: '1 proposal to confirm',
     }
 
     const ZH = {
@@ -391,10 +383,6 @@ window.__ModuleLoader__.load({
       }
 
       /** Proposals waiting for a human click. */
-      pending() {
-        return this.snapshot.assignments.filter(record => record.status === 'proposed')
-      }
-
       /** Everything the panel's queue lists: confirmable and retryable rows. */
       queue() {
         return this.snapshot.assignments
@@ -971,9 +959,7 @@ window.__ModuleLoader__.load({
       const t = controller.t
       // Failed deliveries stay visible: the reason is usually "this bot has no
       // session yet", and retrying is one click once it does.
-      const pending = snapshot.assignments
-        .filter(record => record.status === 'proposed' || record.status === 'failed')
-        .slice(-8)
+      const pending = controller.queue()
       if (pending.length === 0) return null
       const confirming = pending.filter(record => record.status === 'proposed').length
       return h('section', { className: 'bt-proposals', 'aria-label': t('proposals') },

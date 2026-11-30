@@ -59,8 +59,12 @@ entry badges the count, a frame-wide pill keeps them in sight, and your click on
 **Dispatch** (or **Dispatch all**) delivers them.
 
 Selecting a bot and pressing **Assign a task** dispatches to that bot directly. A
-delivery that cannot start stays in the queue with its reason and a **Retry**
-instead of disappearing.
+delivery that cannot start is held as a durable effect, retried with backoff, and
+shown in the queue with its reason and a **Retry** button instead of disappearing.
+
+Work can also arrive without anyone in this panel asking. That path — triggers,
+the policy gate, threads and the ticket stages — is described under [Tickets](#tickets)
+and in [`docs/DESIGN-v2.md`](DESIGN-v2.md).
 
 `unattended: true` widens delivery to every caller, chief or not. The default is
 off, so only the chief can send work on its own.
@@ -96,14 +100,43 @@ The host backend also registers eight tools, so an agent can manage the same ros
 | `team_report` | Files a report on the ticket this bot is working on, which moves its stage. |
 | `team_trigger` | Files an event through the policy gate: it opens a ticket, continues its thread, or is refused. |
 
+## Tickets
+
+The full model — sources, threads, the policy gate, stages and reports — is in
+[`docs/DESIGN-v2.md`](DESIGN-v2.md). This is the operational summary.
+
+Every assignment record is a ticket. It carries the thread it came from
+(`threadKey`), who asked (`actor`), the policy version it was accepted under
+(`basis`), its own directory (`dir`), and the bot's latest `report`.
+
+The stage you see in the panel is derived, never stored twice:
+
+| Stage | Meaning |
+| --- | --- |
+| Queued | accepted, waiting for a person (policy `ask`) or for a retry |
+| Working | delivered, no report yet, or a `progress` report |
+| Awaiting review | the bot reported `ready` or `waiting` |
+| Blocked / Failed | the bot reported a problem, or delivery failed |
+| Done / Stopped | finished, or cancelled by a person |
+Stopping a ticket closes it; it does not interrupt a turn the bot is already running.
+The bot still has its conversation, and the next ticket simply arrives after it.
+
+Triggers reach the same record through `POST /bots-team/api/triggers` or the
+`team_trigger` tool. A trigger on a live thread extends the ticket; on a finished
+thread it resumes it. Every trigger is recorded, including refused ones, with the
+reason and the ticket it touched.
+
 ## Where the data lives
 
-- Roster: `$DSH_HOME/bots-team/team.json` (`~/.dsh/bots-team/team.json` by default),
-  including the last 100 assignment records.
+- Roster: `$DSH_HOME/bots-team/team.json` (`~/.dsh/bots-team/team.json` by default).
+  One file holds the roster, the policy, the last 100 tickets, the last 20 pending
+  deliveries (effects), and the last 200 trigger records.
 - Bot folders: `$DSH_HOME/bots-team/bots/<bot-id>/`, each with `AGENTS.md` and a
   `.git` directory that marks the folder as its own instruction root so guidance
   from parent directories does not leak in.
-- Row config `dataDir` moves both elsewhere.
+- Ticket directories: `$DSH_HOME/bots-team/work/<bot-id>/<ticket-id>/`, created
+  before delivery and named in the task text.
+- Row config `dataDir` moves all of it elsewhere.
 
 Removing a bot drops it from the roster only. The folder, its files, and its
 session are left alone, so a removal is recoverable.
@@ -122,6 +155,6 @@ session are left alone, so a removal is recoverable.
 - Deleting a bot does not archive its session; that stays in the session list.
 - A bot needs a session before it can receive work. The panel creates and binds
   one on the first dispatch, and `op: open` does the same from the Host for a
-  caller that has no browser; when creation fails the assignment records that
-  reason instead of doing nothing.
+  caller that has no browser. When creation fails, the ticket is held and retried
+  by the effect pump rather than failed.
 - Completion is noticed on the panel's next refresh, not pushed.

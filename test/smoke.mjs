@@ -344,7 +344,7 @@ await check('a record that already finished is not moved again by a late waiter'
   const store = new host.TeamStore(dir, () => {})
   await store.load()
   const [record] = await store.propose([{ botId: 'scout', task: '先取消，再迟到一个 done。' }], 'panel')
-  await store.cancel(record.id)
+  await store.stopTicket(record.id, 'test cancel')
   const late = await store.settle(record.id, 'done')
   assert.equal(late.status, 'cancelled', 'a late settle cannot overwrite a decision')
   const state = await new host.TeamStore(dir, () => {}).load()
@@ -457,8 +457,12 @@ await check('a bot report moves the ticket stage, and a person resumes a blocked
   const blocked = await store.reportTicket('scout', { kind: 'blocked', summary: '缺少 API key' })
   assert.equal(blocked.stage, 'blocked')
 
-  // A person's message on the thread lifts the block and the ticket is queued again.
+  // A person's message on the thread lifts the block and reaches the working bot.
+  const deliveredTo = []
+  store.deliver = async (bot, record) => { deliveredTo.push(record.task) }
   const resumed = await store.acceptTrigger({ source: 'http', actor: 'owner', text: 'key 已经放到环境变量里了', threadKey: 'gh:9' })
+  assert.equal(deliveredTo.length, 1, 'a live ticket receives the addition as a message')
+  assert.match(deliveredTo[0], /补充输入/u)
   assert.equal(resumed.disposition, 'fanned-out')
   const afterWrite = (await store.load()).assignments.find(entry => entry.id === ticket.id)
   assert.equal(afterWrite.report, undefined, 'the block is cleared by a person')

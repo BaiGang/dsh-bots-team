@@ -233,6 +233,10 @@ class TeamStore {
   }
 
   /** The body of {@link load}: read, seed when empty, then persist and prepare folders. */
+  /**
+   * Read the roster, seeding a fresh one on the very first run.
+   * @returns The loaded state.
+   */
   async readOrSeed() {
     const state = await this.readState()
     this.state = state
@@ -418,6 +422,15 @@ class TeamStore {
   }
 
   /**
+   * Attach the derived stage to a ticket, for a caller that renders it.
+   * @param record - ticket record.
+   * @returns The ticket with `stage`.
+   */
+  withStage(record) {
+    return { ...record, stage: this.stageOf(record) }
+  }
+
+  /**
    * Write down one incoming event, whether or not it starts work.
    * @param entry - trigger summary.
    * @returns The stored record.
@@ -573,6 +586,11 @@ class TeamStore {
   }
 
   /** Public, client-safe projection of the roster. */
+  /**
+   * Everything the panel and the tools read: roster, policy, tickets, triggers.
+   * Tickets carry their derived stage, so no caller recomputes it.
+   * @returns A detached snapshot.
+   */
   snapshot() {
     const state = this.state ?? { version: TEAM_VERSION, team: { name: 'My team', createdAt: 0 }, bots: [], assignments: [] }
     return {
@@ -588,7 +606,7 @@ class TeamStore {
       triggers: (state.triggers ?? []).slice(-20).map(entry => ({ ...entry })),
       effects: (state.effects ?? []).map(entry => ({ ...entry })),
       bots: state.bots.map(bot => ({ ...bot })),
-      assignments: state.assignments.map(record => ({ ...record, stage: this.stageOf(record) })),
+      assignments: state.assignments.map(record => this.withStage(record)),
       templates: Object.entries(TEMPLATES).map(([id, template]) => ({ id, ...template })),
     }
   }
@@ -879,7 +897,7 @@ class TeamStore {
       return this.settle(record.id, 'failed', message)
     }
     const delivered = this.state?.assignments.find(entry => entry.id === record.id) ?? record
-    return { ...delivered, stage: this.stageOf(delivered) }
+    return this.withStage(delivered)
   }
 
   /**
@@ -943,25 +961,22 @@ class TeamStore {
     const body = text(input?.text, '', 4000)
     const threadKey = text(input?.threadKey, '', 200) || `${source}:${randomUUID().slice(0, 8)}`
     const wantedBot = text(input?.botId, '', 60)
-    if (!SOURCE_KINDS.includes(source)) {
-      return this.noteTrigger({ source, actor, threadKey, disposition: 'refused', reason: `unknown source "${source}"` })
-    }
-    if (body === '') {
-      return this.noteTrigger({ source, actor, threadKey, disposition: 'refused', reason: 'empty trigger text' })
-    }
+    const invalid = !SOURCE_KINDS.includes(source)
+      ? `unknown source "${source}"`
+      : (body === '' ? 'empty trigger text' : '')
+    if (invalid !== '') return this.noteTrigger({ source, actor, threadKey, disposition: 'refused', reason: invalid })
     return this.mutate(async (state) => {
       const policy = this.normalizePolicy(state.policy)
-      if (policy.sources[source]?.enabled === false) {
-        const record = this.recordTrigger({ source, actor, threadKey, disposition: 'refused', reason: `source "${source}" is off` })
-        state.triggers.push(record)
+      const refusal = policy.sources[source]?.enabled === false
+        ? `source "${source}" is off`
+        : (policy.actors.length > 0 && !policy.actors.includes(actor)
+            ? `actor "${actor || 'unknown'}" is not allowed`
+            : '')
+      if (refusal !== '') {
+        const record = this.recordTrigger({ source, actor, threadKey, disposition: 'refused', reason: refusal })
+        state.triggers = [...state.triggers, record].slice(-TRIGGER_LIMIT)
         await this.write(state)
-        return { disposition: 'refused', reason: record.reason, trigger: record }
-      }
-      if (policy.actors.length > 0 && !policy.actors.includes(actor)) {
-        const record = this.recordTrigger({ source, actor, threadKey, disposition: 'refused', reason: `actor "${actor || 'unknown'}" is not allowed` })
-        state.triggers.push(record)
-        await this.write(state)
-        return { disposition: 'refused', reason: record.reason, trigger: record }
+        return { disposition: 'refused', reason: refusal, trigger: record }
       }
 
       // A thread with an ended ticket resumes it; a thread with a live ticket
@@ -978,7 +993,19 @@ class TeamStore {
         record.ticketId = live.id
         state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
         await this.write(state)
-        return { disposition: 'fanned-out', ticket: { ...live, stage: this.stageOf(live) } }
+        // A ticket already in the bot's hands has to learn about the addition;
+        // a queued one carries it in its task text and will be dispatched with it.
+        if (live.status === 'sent') {
+          const bot = state.bots.find(candidate => candidate.id === live.botId)
+          if (bot !== undefined && this.deliver !== undefined && typeof bot.sessionId === 'string' && bot.sessionId !== '') {
+            try {
+              await this.deliver(bot, { ...live, task: `同一张工单的补充输入：\n${body}` })
+            } catch (error) {
+              this.warn(`bots-team: could not deliver a follow-up (${String(error?.message ?? error)})`)
+            }
+          }
+        }
+        return { disposition: 'fanned-out', ticket: this.withStage(live) }
       }
       const ended = onThread.filter(entry => entry.status === 'done' || entry.status === 'failed' || entry.status === 'cancelled').at(-1)
       if (ended !== undefined) {
@@ -993,7 +1020,7 @@ class TeamStore {
         record.ticketId = ended.id
         state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
         await this.write(state)
-        return { disposition: 'resumed', ticket: { ...ended, stage: this.stageOf(ended) } }
+        return { disposition: 'resumed', ticket: this.withStage(ended) }
       }
 
       const bot = state.bots.find(candidate => candidate.id === wantedBot)
@@ -1071,7 +1098,7 @@ class TeamStore {
         owned.error = owned.report.summary || 'the bot reported failure'
       }
       await this.write(state)
-      return { ...owned, stage: this.stageOf(owned) }
+      return this.withStage(owned)
     })
   }
 
@@ -1083,7 +1110,7 @@ class TeamStore {
    */
   async stopTicket(id, reason) {
     const stopped = await this.transition(id, ['proposed', 'sent'], 'cancelled', text(reason, 'stopped by a person', 300), true)
-    return { ...stopped, stage: this.stageOf(stopped) }
+    return this.withStage(stopped)
   }
 
   /**
@@ -1092,8 +1119,11 @@ class TeamStore {
    * @returns The ticket.
    */
   async retryTicket(id) {
+    // The check belongs inside the mutation: between a separate read and this
+    // write, a dispatch can claim the record and the retry would re-queue work
+    // that is already running.
     const retried = await this.transition(id, ['failed', 'cancelled'], 'proposed', '', true)
-    return { ...retried, stage: this.stageOf(retried) }
+    return this.withStage(retried)
   }
 
   /**
@@ -1182,41 +1212,6 @@ class TeamStore {
    */
   policy() {
     return this.normalizePolicy(this.state?.policy)
-  }
-
-  /**
-   * Put a failed assignment back in the queue so it can be dispatched again.
-   * @param id - assignment identity.
-   * @returns The updated record.
-   */
-  async reopen(id) {
-    // The check belongs inside the mutation: between a separate read and this
-    // write, a dispatch can claim the record and reopen would re-queue a task
-    // that is already running.
-    return this.transition(id, ['failed'], 'proposed', '', true)
-  }
-
-  /**
-   * Mark one proposal cancelled.
-   * @param id - assignment identity.
-   * @returns The updated record.
-   */
-  async cancel(id) {
-    return this.transition(id, ['proposed', 'failed'], 'cancelled', '')
-  }
-
-  /**
-   * Resolve one assignment in a required state.
-   * @param id - assignment identity.
-   * @param allowed - statuses this operation accepts.
-   * @returns The record.
-   */
-  async findAssignment(id, allowed) {
-    await this.load()
-    const record = this.state?.assignments.find(candidate => candidate.id === String(id ?? ''))
-    if (record === undefined) throw new Error(`unknown assignment "${String(id ?? '')}"`)
-    if (!allowed.includes(record.status)) throw new Error(`assignment is ${record.status}, not ${allowed.join(' or ')}`)
-    return record
   }
 
   /**
@@ -1571,10 +1566,11 @@ async function dispatchRequest(request, store) {
       else if (op === 'update') result = { bot: await store.update(String(body.botId ?? ''), body.patch ?? {}) }
       else if (op === 'delete') result = { removed: await store.remove(String(body.botId ?? '')) }
       else if (op === 'bind') result = { bot: await store.bind(String(body.botId ?? ''), body.sessionId) }
+      // Roster operations.
       else if (op === 'propose') result = { assignments: await store.propose(normalizeItems(body), String(body.source ?? 'panel')) }
       else if (op === 'dispatch') result = { assignment: await store.dispatch(String(body.assignmentId ?? '')) }
       else if (op === 'assign') result = { assignment: await store.assignNow(String(body.botId ?? ''), String(body.task ?? '')) }
-      else if (op === 'cancel') result = { assignment: await store.cancel(String(body.assignmentId ?? '')) }
+      else if (op === 'cancel') result = { ticket: await store.stopTicket(String(body.assignmentId ?? body.ticketId ?? ''), 'cancelled from the queue') }
       else if (op === 'dispatchAll') {
         const dispatched = await store.dispatchAll()
         result = {
@@ -1584,9 +1580,10 @@ async function dispatchRequest(request, store) {
         }
       }
       else if (op === 'cancelAll') result = { cancelled: await store.cancelAll() }
-      else if (op === 'reopen') result = { assignment: await store.reopen(String(body.assignmentId ?? '')) }
+      else if (op === 'reopen') result = { ticket: await store.retryTicket(String(body.assignmentId ?? body.ticketId ?? '')) }
       else if (op === 'restart') result = { bot: await store.restart(String(body.botId ?? '')) }
       else if (op === 'open') result = { bot: await store.openSession(String(body.botId ?? '')) }
+      // Ticket operations: intake, reports, lifecycle, policy.
       else if (op === 'trigger') {
         const outcome = await store.acceptTrigger({
           source: body.source ?? 'http',
@@ -1605,6 +1602,9 @@ async function dispatchRequest(request, store) {
       else if (op === 'policy') result = { policy: await store.setPolicy(body.patch ?? body) }
       else if (op === 'runEffects') result = await store.runEffects()
       else return reply(400, { ok: false, error: `unknown op "${op}"` })
+      // `assignment` and `ticket` are the same record. Both keys carry it so an
+      // older caller and a newer one cannot drift apart.
+      if (result.ticket !== undefined) result = { ...result, assignment: result.ticket }
       return reply(200, { ok: true, ...result, state: store.snapshot() })
     }
     return reply(404, { ok: false, error: `no route ${route}` })
