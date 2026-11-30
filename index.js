@@ -878,7 +878,8 @@ class TeamStore {
       }
       return this.settle(record.id, 'failed', message)
     }
-    return this.state?.assignments.find(entry => entry.id === record.id) ?? record
+    const delivered = this.state?.assignments.find(entry => entry.id === record.id) ?? record
+    return { ...delivered, stage: this.stageOf(delivered) }
   }
 
   /**
