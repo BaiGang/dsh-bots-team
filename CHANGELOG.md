@@ -3,6 +3,33 @@
 Every released version, newest first. The same notes live on the
 [releases page](https://github.com/BaiGang/dsh-bots-team/releases).
 
+## v2.0.0 — mini Super-agent: triggers, policy, tickets (2026-11-30)
+
+**A mini Super-agent on top of the roster.** The roster answered *who*; this adds the other half at the size one plugin can carry — how work arrives, what authorizes it, and what survives a crash. The design note is `docs/DESIGN-v2.md`.
+
+- **Intake.** `POST /bots-team/api/triggers` and the `team_trigger` tool are the only writers. A trigger is attributed to a thread: a second trigger on a live thread extends it, one on an ended thread resumes it instead of opening another ticket.
+- **Policy gate.** A source can be switched off; a non-empty actor list refuses strangers; `ask` holds every ticket for a person, `auto` dispatches on arrival. Each ticket records the policy version it was accepted under, and a policy change never revokes it. Every refusal is logged with its reason.
+- **Tickets.** Assignments now carry `threadKey`, `actor`, `basis`, `dir`, `report` and a derived stage: queued → working → awaiting-review | blocked | failed → done | cancelled. The stage is computed, never stored twice.
+- **Reports.** `team_report` lets a bot file progress / waiting / ready / blocked / failed / dropped; the panel shows the resulting stage, the report and the thread.
+- **Isolation.** Each ticket gets `work/<bot>/<ticket>/`, created before delivery and named in the task text.
+- **Durability.** A delivery that cannot start is held as a durable effect and retried with exponential backoff, instead of failing work a person would have to re-file. Interrupted tickets get a recovery note on the next activation.
+- **Panel.** A ticket strip above the conversation with stage badge, report summary, thread, and Stop.
+
+Verified live: a stranger was refused by policy, an allowed trigger opened a ticket, a second message on the same thread extended it, dispatch created the ticket directory, a `blocked` report moved the stage, a person's reply cleared the block, and Stop cancelled the ticket.
+
+Deliberately not included — per-ticket Sessions, model-side assessment, channels, worktrees — see the design note for why. 65 headless checks.
+
+## v1.6.3 — the remaining review items (2026-11-30)
+
+**The four remaining review items.**
+
+- **Agent handles are released.** Every `resume` used to leak an `AgentHandle` — the factory hands ownership to the caller. Re-resuming a Session now disposes the previous handle, restarting a bot releases the archived conversation's agent, and unloading the plugin releases the rest. A test counts the disposals.
+- **The mask and shadows follow the theme.** Three black shadows and the dialog backdrop became `--dsw-alias-bg-mask-1`, `--dsw-elevation-panel`, and `--dsw-elevation-prominent` — the tokens DSH's own dialogs use — with the previous values as fallbacks.
+- **A failing check no longer leaves temp directories.** Every `mkdtemp` goes through a helper that registers the directory; a single cleanup at the end removes them all.
+- **`CHANGELOG.md`** now exists, generated from all 17 tags: release notes where they exist, commit subjects otherwise. It ships in the tarball and both READMEs link it.
+
+61 headless checks.
+
 ## v1.6.2 — deeper implementation review (2026-11-27)
 
 **A deeper pass over the implementation, not just the diff.**
