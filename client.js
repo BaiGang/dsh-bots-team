@@ -71,6 +71,17 @@ window.__ModuleLoader__.load({
       emptyChat: 'No messages yet.',
       chiefBadge: 'Chief of staff',
       proposals: 'Proposals from the chief',
+      tickets: 'Tickets in flight',
+      ticketsHint: 'Each ticket has its own directory; a report moves its stage.',
+      stageQueued: 'queued',
+      stageWorking: 'working',
+      stageReview: 'awaiting review',
+      stageBlocked: 'blocked',
+      stageFailed: 'failed',
+      stageDone: 'done',
+      stageStopped: 'stopped',
+      stopTicket: 'Stop',
+      stopTicketDone: '{name} stopped that ticket',
       proposalsHint: 'Nothing is sent until you dispatch it.',
       dispatch: 'Dispatch',
       retry: 'Retry',
@@ -140,6 +151,17 @@ window.__ModuleLoader__.load({
       emptyChat: '还没有消息。',
       chiefBadge: '参谋长',
       proposals: '参谋长的派单建议',
+      tickets: '进行中的工单',
+      ticketsHint: '每张工单有自己的目录；Bot 报告一次，阶段就更新一次。',
+      stageQueued: '排队中',
+      stageWorking: '进行中',
+      stageReview: '待复核',
+      stageBlocked: '受阻',
+      stageFailed: '失败',
+      stageDone: '完成',
+      stageStopped: '已停止',
+      stopTicket: '停止',
+      stopTicketDone: '{name} 的工单已停止',
       proposalsHint: '你点派发之前，什么都不会发出去。',
       dispatch: '派发',
       retry: '重试',
@@ -747,6 +769,20 @@ window.__ModuleLoader__.load({
         }
       }
 
+      /**
+       * Stop one ticket the bot is working on.
+       * @param id - ticket id.
+       */
+      async stopTicket(id) {
+        try {
+          const body = await call('/bots', { method: 'POST', body: JSON.stringify({ op: 'stop', ticketId: id, reason: 'stopped from the panel' }) })
+          this.set({ assignments: body.state?.assignments ?? this.snapshot.assignments })
+          this.notify(this.t('stopTicketDone').replace('{name}', body.ticket?.botName ?? ''))
+        } catch (error) {
+          this.set({ notice: `${this.t('stopTicket')}: ${String(error?.message ?? error)}` })
+        }
+      }
+
       /** Open the bot editor for an existing bot. */
       edit(id) {
         this.set({ editing: id })
@@ -982,6 +1018,54 @@ window.__ModuleLoader__.load({
               className: 'bt-btn',
               onClick: () => { void controller.dismissProposal(record.id) },
             }, t('dismiss'))))))
+    }
+
+    /** Stage labels, in the reader's language. */
+    const STAGE_LABEL = {
+      queued: 'stageQueued',
+      working: 'stageWorking',
+      'awaiting-review': 'stageReview',
+      blocked: 'stageBlocked',
+      failed: 'stageFailed',
+      done: 'stageDone',
+      cancelled: 'stageStopped',
+    }
+
+    /**
+     * Tickets the bot is working on: the stage comes from the Host, and a person
+     * can stop one from here. This is the mini Super-agent's visible half.
+     * @param props - controller and snapshot.
+     * @returns Ticket strip, or null when nothing is in flight.
+     */
+    function Tickets({ controller, snapshot }) {
+      const t = controller.t
+      const live = snapshot.assignments
+        .filter(record => record.status === 'sent' || record.status === 'failed')
+        .filter(record => (record.stage ?? 'working') !== 'done' && (record.stage ?? 'working') !== 'cancelled')
+        .slice(-6)
+      if (live.length === 0) return null
+      return h('section', { className: 'bt-tickets', 'aria-label': t('tickets') },
+        h('div', { className: 'bt-proposals-head' },
+          h('span', { className: 'bt-proposals-title' }, t('tickets')),
+          h('span', { className: 'bt-proposals-hint' }, t('ticketsHint'))),
+        live.map(record => h('div', {
+          key: record.id,
+          className: `bt-proposal bt-stage bt-stage-${String(record.stage ?? 'working')}`,
+        },
+          h('div', { className: 'bt-proposal-text' },
+            h('span', { className: 'bt-proposal-to' },
+              record.botName,
+              h('span', { className: 'bt-stage-badge' }, t(STAGE_LABEL[record.stage ?? 'working'] ?? 'stageWorking'))),
+            h('span', { className: 'bt-proposal-task' }, record.title ?? record.task),
+            record.report?.summary ? h('span', { className: 'bt-proposal-report' }, record.report.summary) : null,
+            record.error !== '' ? h('span', { className: 'bt-proposal-error' }, record.error) : null,
+            record.threadKey !== '' ? h('span', { className: 'bt-proposal-thread' }, record.threadKey) : null),
+          h('div', { className: 'bt-proposal-actions' },
+            h('button', {
+              type: 'button',
+              className: 'bt-btn',
+              onClick: () => { void controller.stopTicket(record.id) },
+            }, t('stopTicket'))))))
     }
 
     /**
@@ -1387,6 +1471,7 @@ window.__ModuleLoader__.load({
                 }))),
           h('section', { className: 'bt-chat' },
             h(Proposals, { controller, snapshot }),
+            h(Tickets, { controller, snapshot }),
             h(Chat, { controller, snapshot }))),
         snapshot.toast === ''
           ? null
@@ -1681,6 +1766,7 @@ h6.bt-md-h { font-size: 12.5px; }
   background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1);
   display: flex; flex-direction: column; gap: 8px; flex: none;
 }
+.bt-tickets { border-bottom: 1px solid var(--dsw-alias-border-l1); padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; background: var(--dsw-alias-bg-layer-1); }
 .bt-proposals-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .bt-proposals-title { font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
 .bt-count {
@@ -1688,6 +1774,15 @@ h6.bt-md-h { font-size: 12.5px; }
   color: var(--dsw-alias-bg-base); background: var(--dsw-alias-brand-primary);
 }
 .bt-proposals-hint { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.bt-stage-badge {
+  margin-left: 8px; padding: 1px 6px; border-radius: 999px; font-size: 10px;
+  border: 1px solid var(--dsw-alias-border-l1); color: var(--dsw-alias-label-secondary);
+}
+.bt-stage-working .bt-stage-badge { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+.bt-stage-review .bt-stage-badge { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
+.bt-stage-blocked .bt-stage-badge, .bt-stage-failed .bt-stage-badge { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
+.bt-proposal-report, .bt-proposal-thread { display: block; font-size: 11px; color: var(--dsw-alias-label-secondary); margin-top: 2px; }
+.bt-proposal-thread { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; opacity: 0.75; }
 .bt-proposal {
   display: flex; gap: 10px; align-items: flex-start; justify-content: space-between;
   padding-top: 8px; border-top: 1px solid var(--dsw-alias-border-l1);

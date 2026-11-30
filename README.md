@@ -60,6 +60,29 @@ If a delivery cannot start — usually because the bot has no Session yet — th
 
 **Unattended mode** (`unattended: true`) widens that: every caller delivers, not just the chief. The panel displays the active mode, so it is always clear which behaviour is in force.
 
+## Mini Super-agent: Triggers, Policy, Tickets
+
+Beyond the roster, the plugin carries a small version of the Super-agent idea, so
+work can arrive by itself and be authorized before it starts. The design note is
+[`docs/DESIGN-v2.md`](docs/DESIGN-v2.md).
+
+- **Triggers.** `POST /bots-team/api/triggers` (or the `team_trigger` tool) is the
+  only intake. A trigger is attributed to a thread (`threadKey`), and a second
+  trigger on that thread either extends the live ticket or resumes an ended one.
+- **Policy.** One policy record decides which sources are on and which actors may
+  originate work. Each ticket keeps the policy version it was accepted under; a
+  change is recorded, never retroactive. `ask` holds every ticket for a person,
+  `auto` dispatches on arrival.
+- **Tickets.** Assignments are tickets: they carry `threadKey`, `actor`, `basis`,
+  `dir` and a `report`. The stage is derived, never stored twice:
+  `queued → working → awaiting-review | blocked | failed → done | cancelled`.
+- **Reports.** `team_report` lets the bot say `progress`, `waiting`, `ready`,
+  `blocked`, `failed` or `dropped`; the panel shows the stage that produces.
+- **Isolation and durability.** Each ticket gets `work/<bot>/<ticket>/` and is told
+  so in its task. A delivery that cannot start is queued as an effect with
+  backoff instead of failing the work, and an interrupted ticket gets a recovery
+  note on the next activation.
+
 ## Features
 
 * **Sidebar integration** — Adds a global **Team** entry to the left sidebar (two chat bubbles and a small spark for the chief) that opens the roster view in the main column.
@@ -141,8 +164,10 @@ Other agents in DSH can inspect and manage your roster programmatically:
 | `team_hire` | Creates a new bot (name, role, persona, emoji) and initializes its workspace folder. |
 | `team_brief` | Updates an existing bot's persona instructions or role. |
 | `team_fire` | Removes a bot from the roster while leaving its folder and Session intact on disk. |
-| `team_assign` | Records one or more assignments for named bots. Delivers immediately only in unattended mode; otherwise waits for confirmation in the panel. |
+| `team_assign` | Hands work to named bots: the chief's own call delivers, any other Session only proposes. |
+| `team_trigger` | Files an event through the same policy gate a source uses, which opens, continues, or refuses a ticket. |
 | `team_status` | Reports each bot's Session, whether its agent is live and running, and the state of recent assignments. |
+| `team_report` | Files a report on the ticket a bot is working on (`progress`, `waiting`, `ready`, `blocked`, `failed`, `dropped`), which moves its stage. |
 
 > **Example:** Ask any DSH chat to *"Hire a reviewer bot that is strict about unit tests"* — the new bot appears in your Team panel on the next refresh.
 
@@ -167,7 +192,7 @@ Other agents in DSH can inspect and manage your roster programmatically:
 | [`assets/`](assets/) | Storefront tile (`icon-180.png`) and its SVG source (`tile.svg`). |
 | [`icon.svg`](icon.svg) | Plugin icon, resolved through the `./icon` export. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Every released version with the notes that shipped with it. |
-| [`test/smoke.mjs`](test/smoke.mjs) | Headless test suite (61 checks covering both host and client). |
+| [`test/smoke.mjs`](test/smoke.mjs) | Headless test suite (65 checks covering both host and client). |
 
 **Zero external dependencies:** The host backend uses only Node.js built-ins so it runs across any DSH profile. The browser client imports only React from DSH's runtime module table.
 
@@ -176,10 +201,10 @@ Other agents in DSH can inspect and manage your roster programmatically:
 Run the smoke test suite:
 
 ```sh
-node test/smoke.mjs      # runs 61 checks; exits non-zero on failure
+node test/smoke.mjs      # runs 65 checks; exits non-zero on failure
 ```
 
-The suite drives the served handler through mocked Node request/response pairs (and a few cases through the transport-free dispatcher), exercises roster operations and all six agent tools against a temporary directory, and loads `client.js` through a `__ModuleLoader__` stub with a lightweight React shim to assert rendered output and data flow — no browser required. It also guards against past regressions: a cleared Session binding cannot be resurrected by a stale snapshot, a persona never leaks to a Session outside the roster, and no brand-filled control hardcodes a white label.
+The suite drives the served handler through mocked Node request/response pairs (and a few cases through the transport-free dispatcher), exercises roster operations and all eight agent tools against a temporary directory, and loads `client.js` through a `__ModuleLoader__` stub with a lightweight React shim to assert rendered output and data flow — no browser required. It also guards against past regressions: a cleared Session binding cannot be resurrected by a stale snapshot, a persona never leaks to a Session outside the roster, and no brand-filled control hardcodes a white label.
 
 ## Known Limitations
 

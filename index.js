@@ -32,6 +32,15 @@ const API_PREFIX = '/bots-team/api'
 const TEAM_VERSION = 2
 /** Identifier of the built-in chief of staff. */
 const CHIEF_ID = 'chief'
+/** Ticket stages, derived from status plus the latest report. */
+const STAGES = ['queued', 'working', 'awaiting-review', 'blocked', 'failed', 'done', 'cancelled']
+/** Report kinds a bot may file against its ticket. */
+const REPORT_KINDS = ['progress', 'waiting', 'ready', 'blocked', 'failed', 'dropped']
+/** Trigger sources shipped with the plugin. */
+const SOURCE_KINDS = ['http', 'tool', 'chief', 'panel']
+/** How many trigger records are kept for audit. */
+const TRIGGER_LIMIT = 200
+
 /** Title of the one Workspace the whole team shares. */
 const WORKSPACE_TITLE = 'Bot team'
 /** How many assignment records are kept. */
@@ -305,12 +314,124 @@ class TeamStore {
     }
     const assignments = (Array.isArray(parsed?.assignments) ? parsed.assignments : [])
       .filter(record => record !== null && typeof record === 'object' && typeof record.id === 'string')
+      .map(record => this.normalizeTicket(record))
       .slice(-ASSIGNMENT_LIMIT)
     return {
       version: TEAM_VERSION,
       team: { name: text(parsed?.team?.name, 'My team', 80), createdAt: Number(parsed?.team?.createdAt) || Date.now() },
+      policy: this.normalizePolicy(parsed?.policy),
+      triggers: (Array.isArray(parsed?.triggers) ? parsed.triggers : [])
+        .filter(entry => entry !== null && typeof entry === 'object')
+        .slice(-TRIGGER_LIMIT),
+      effects: (Array.isArray(parsed?.effects) ? parsed.effects : [])
+        .filter(entry => entry !== null && typeof entry === 'object' && typeof entry.id === 'string')
+        .slice(-50),
       bots,
       assignments,
+    }
+  }
+
+  /**
+   * Coerce one stored assignment into a ticket the current schema understands.
+   * Tickets and assignments are the same record: the ticket fields are added
+   * here so no second bookkeeping layer can drift out of sync.
+   * @param raw - stored record.
+   * @returns Normalized ticket.
+   */
+  normalizeTicket(raw) {
+    const status = ['proposed', 'sent', 'done', 'failed', 'cancelled'].includes(raw.status) ? raw.status : 'proposed'
+    const report = raw.report !== null && typeof raw.report === 'object' && REPORT_KINDS.includes(raw.report.kind)
+      ? { kind: raw.report.kind, summary: text(raw.report.summary, '', 1200), at: Number(raw.report.at) || 0 }
+      : undefined
+    return {
+      id: raw.id,
+      botId: String(raw.botId ?? ''),
+      botName: text(raw.botName, '', 60),
+      task: text(raw.task, '', 4000),
+      status,
+      source: text(raw.source, 'panel', 40),
+      createdAt: Number(raw.createdAt) || Date.now(),
+      sentAt: raw.sentAt === null || raw.sentAt === undefined ? null : Number(raw.sentAt) || null,
+      finishedAt: raw.finishedAt === null || raw.finishedAt === undefined ? null : Number(raw.finishedAt) || null,
+      error: text(raw.error, '', 500),
+      // Ticket fields. Older records simply carry none of them.
+      title: text(raw.title ?? raw.task, '', 90),
+      threadKey: text(raw.threadKey, '', 200),
+      actor: text(raw.actor, '', 120),
+      basis: raw.basis !== null && typeof raw.basis === 'object'
+        ? {
+            via: text(raw.basis.via, 'addressed', 40),
+            strength: raw.basis.strength === 'inferred' ? 'inferred' : 'explicit',
+            policyVersion: Number(raw.basis.policyVersion) || 0,
+            rules: Array.isArray(raw.basis.rules) ? raw.basis.rules.map(rule => text(rule, '', 60)).slice(0, 8) : [],
+          }
+        : undefined,
+      dir: text(raw.dir, '', 400),
+      report,
+      resumedAt: Number(raw.resumedAt) || 0,
+    }
+  }
+
+  /**
+   * Coerce a stored policy. The gate is deterministic, so its shape is small.
+   * @param raw - stored policy.
+   * @returns Normalized policy.
+   */
+  normalizePolicy(raw) {
+    const mode = raw?.mode === 'auto' ? 'auto' : 'ask'
+    const actors = Array.isArray(raw?.actors)
+      ? raw.actors.map(actor => text(actor, '', 120)).filter(actor => actor !== '').slice(0, 50)
+      : []
+    const off = raw?.sources !== null && typeof raw?.sources === 'object' ? raw.sources : undefined
+    const sources = {}
+    for (const kind of SOURCE_KINDS) {
+      sources[kind] = { enabled: off?.[kind]?.enabled !== false }
+    }
+    return {
+      version: Number(raw?.version) || 1,
+      mode,
+      actors,
+      sources,
+      updatedAt: Number(raw?.updatedAt) || 0,
+    }
+  }
+
+  /**
+   * Derive a ticket's stage from its lifecycle status and its latest report.
+   * The stage is never stored: one source of truth, no drift.
+   * @param record - ticket record.
+   * @returns One of {@link STAGES}.
+   */
+  stageOf(record) {
+    if (record.status === 'cancelled') return 'cancelled'
+    if (record.status === 'failed') return 'failed'
+    if (record.status === 'done') return 'done'
+    if (record.status === 'proposed') return 'queued'
+    switch (record.report?.kind) {
+      case 'ready':
+      case 'waiting': return 'awaiting-review'
+      case 'blocked': return 'blocked'
+      case 'failed': return 'failed'
+      case 'dropped': return 'done'
+      default: return 'working'
+    }
+  }
+
+  /**
+   * Write down one incoming event, whether or not it starts work.
+   * @param entry - trigger summary.
+   * @returns The stored record.
+   */
+  recordTrigger(entry) {
+    return {
+      id: randomUUID().slice(0, 8),
+      at: Date.now(),
+      source: text(entry.source, 'http', 40),
+      actor: text(entry.actor, '', 120),
+      threadKey: text(entry.threadKey, '', 200),
+      disposition: text(entry.disposition, 'recorded', 40),
+      reason: text(entry.reason, '', 200),
+      ticketId: text(entry.ticketId, '', 16),
     }
   }
 
@@ -463,8 +584,11 @@ class TeamStore {
       workspacePath: this.root,
       workspaceTitle: WORKSPACE_TITLE,
       unattended: this.unattended === true,
+      policy: this.normalizePolicy(state.policy),
+      triggers: (state.triggers ?? []).slice(-20).map(entry => ({ ...entry })),
+      effects: (state.effects ?? []).map(entry => ({ ...entry })),
       bots: state.bots.map(bot => ({ ...bot })),
-      assignments: state.assignments.map(record => ({ ...record })),
+      assignments: state.assignments.map(record => ({ ...record, stage: this.stageOf(record) })),
       templates: Object.entries(TEMPLATES).map(([id, template]) => ({ id, ...template })),
     }
   }
@@ -704,7 +828,7 @@ class TeamStore {
     // Claim first, deliver second. Delivery resumes an agent and can take
     // seconds, so a second click (or the chief and the panel at once) used to
     // pass the same `proposed` check and send the task twice.
-    const record = await this.mutate(async (state) => {
+    let record = await this.mutate(async (state) => {
       const candidate = state.assignments.find(entry => entry.id === id)
       if (candidate === undefined) throw new Error(`unknown assignment "${id}"`)
       if (candidate.status !== 'proposed' && candidate.status !== 'failed') {
@@ -724,9 +848,35 @@ class TeamStore {
       if (typeof bot.sessionId !== 'string' || bot.sessionId === '') {
         throw new Error(`${bot.name} has no session yet; open its chat once, then dispatch`)
       }
-      await this.deliver(bot, record)
+      // Isolation: each ticket gets its own directory, created before delivery
+      // and named in the task text, so two tickets cannot write over each other.
+      const dir = path.join(this.root, 'work', bot.id, record.id)
+      await mkdir(dir, { recursive: true })
+      const stamped = await this.mutate(async (state) => {
+        const entry = state.assignments.find(candidate => candidate.id === record.id)
+        if (entry !== undefined) {
+          entry.dir = dir
+          await this.write(state)
+        }
+        return entry === undefined ? record : { ...entry }
+      })
+      record = { ...record, ...stamped }
+      const task = record.dir === ''
+        ? record.task
+        : `${record.task}\n\n（工作目录：${record.dir}。产出与临时文件放这里，不要写到名册根目录。）`
+      await this.deliver(bot, { ...record, task })
     } catch (error) {
-      return this.settle(record.id, 'failed', String(error?.message ?? error))
+      const message = String(error?.message ?? error)
+      // A bot with no conversation is a recoverable hold: keep the ticket and
+      // retry it, instead of failing work a person would have to re-file.
+      if (/has no session yet/u.test(message)) {
+        // Persist the hold: the claim already wrote `sent`, and leaving it there
+        // would make the retry look like a second dispatch of running work.
+        const held = await this.transition(record.id, ['sent'], 'proposed', message, true)
+        await this.enqueueEffect('deliver', { ticketId: record.id })
+        return { ...held, stage: 'queued', error: message }
+      }
+      return this.settle(record.id, 'failed', message)
     }
     return this.state?.assignments.find(entry => entry.id === record.id) ?? record
   }
@@ -774,6 +924,263 @@ class TeamStore {
   async assignNow(botId, task) {
     const [record] = await this.propose([{ botId, task }], 'panel')
     return this.dispatch(record.id)
+  }
+
+  /**
+   * The gate and the intake in one place: the only writer of triggers.
+   *
+   * A trigger is refused for a disabled source or an actor outside the allow
+   * list; otherwise it attaches to its thread, resumes an ended ticket on that
+   * thread, or opens a new ticket. In `ask` mode the ticket waits for a person;
+   * in `auto` mode it is dispatched at once.
+   * @param input - { source, actor, text, threadKey?, botId?, title? }.
+   * @returns { disposition, reason, ticket? }.
+   */
+  async acceptTrigger(input) {
+    const source = text(input?.source, 'http', 40)
+    const actor = text(input?.actor, '', 120)
+    const body = text(input?.text, '', 4000)
+    const threadKey = text(input?.threadKey, '', 200) || `${source}:${randomUUID().slice(0, 8)}`
+    const wantedBot = text(input?.botId, '', 60)
+    if (!SOURCE_KINDS.includes(source)) {
+      return this.noteTrigger({ source, actor, threadKey, disposition: 'refused', reason: `unknown source "${source}"` })
+    }
+    if (body === '') {
+      return this.noteTrigger({ source, actor, threadKey, disposition: 'refused', reason: 'empty trigger text' })
+    }
+    return this.mutate(async (state) => {
+      const policy = this.normalizePolicy(state.policy)
+      if (policy.sources[source]?.enabled === false) {
+        const record = this.recordTrigger({ source, actor, threadKey, disposition: 'refused', reason: `source "${source}" is off` })
+        state.triggers.push(record)
+        await this.write(state)
+        return { disposition: 'refused', reason: record.reason, trigger: record }
+      }
+      if (policy.actors.length > 0 && !policy.actors.includes(actor)) {
+        const record = this.recordTrigger({ source, actor, threadKey, disposition: 'refused', reason: `actor "${actor || 'unknown'}" is not allowed` })
+        state.triggers.push(record)
+        await this.write(state)
+        return { disposition: 'refused', reason: record.reason, trigger: record }
+      }
+
+      // A thread with an ended ticket resumes it; a thread with a live ticket
+      // receives the text as an extra input instead of opening a second one.
+      const onThread = state.assignments.filter(record => record.threadKey === threadKey)
+      const live = onThread.find(record => record.status === 'proposed' || record.status === 'sent')
+      const record = this.recordTrigger({ source, actor, threadKey, disposition: 'accepted' })
+      state.triggers.push(record)
+      if (live !== undefined) {
+        live.task = text(`${live.task}\n\n${body}`, live.task, 4000)
+        live.report = undefined
+        live.basis = live.basis ?? { via: 'followup', strength: 'explicit', policyVersion: policy.version, rules: [] }
+        record.disposition = 'fanned-out'
+        record.ticketId = live.id
+        state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
+        await this.write(state)
+        return { disposition: 'fanned-out', ticket: { ...live, stage: this.stageOf(live) } }
+      }
+      const ended = onThread.filter(entry => entry.status === 'done' || entry.status === 'failed' || entry.status === 'cancelled').at(-1)
+      if (ended !== undefined) {
+        ended.status = 'proposed'
+        ended.finishedAt = null
+        ended.error = ''
+        ended.report = undefined
+        ended.task = text(`${ended.task}\n\n${body}`, body, 4000)
+        ended.resumedAt = Date.now()
+        ended.basis = ended.basis ?? { via: 'followup', strength: 'explicit', policyVersion: policy.version, rules: [] }
+        record.disposition = 'resumed'
+        record.ticketId = ended.id
+        state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
+        await this.write(state)
+        return { disposition: 'resumed', ticket: { ...ended, stage: this.stageOf(ended) } }
+      }
+
+      const bot = state.bots.find(candidate => candidate.id === wantedBot)
+        ?? state.bots.find(candidate => candidate.id !== CHIEF_ID)
+      if (bot === undefined) {
+        record.disposition = 'refused'
+        record.reason = 'no bot to do the work'
+        state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
+        await this.write(state)
+        return { disposition: 'refused', reason: record.reason }
+      }
+      const ticket = this.normalizeTicket({
+        id: randomUUID().slice(0, 8),
+        botId: bot.id,
+        botName: bot.name,
+        task: body,
+        title: text(input?.title, body.split('\n')[0], 90),
+        status: 'proposed',
+        source,
+        threadKey,
+        actor,
+        basis: { via: 'addressed', strength: 'explicit', policyVersion: policy.version, rules: [] },
+        dir: path.join(this.root, 'work', bot.id, 'pending'),
+        createdAt: Date.now(),
+      })
+      state.assignments.push(ticket)
+      state.assignments = state.assignments.slice(-ASSIGNMENT_LIMIT)
+      record.ticketId = ticket.id
+      state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
+      await this.write(state)
+      if (policy.mode === 'auto') {
+        const sent = await this.dispatch(ticket.id)
+        return { disposition: 'dispatched', ticket: sent }
+      }
+      return { disposition: 'queued', ticket: { ...ticket, stage: 'queued' } }
+    }).then(result => result)
+  }
+
+  /**
+   * Record a trigger that never reached the mutation queue.
+   * @param entry - trigger summary.
+   * @returns A result shaped like {@link acceptTrigger}.
+   */
+  async noteTrigger(entry) {
+    const record = this.recordTrigger({ ...entry, disposition: 'refused' })
+    await this.mutate(async (state) => {
+      state.triggers.push(record)
+      state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
+      await this.write(state)
+    })
+    return { disposition: 'refused', reason: record.reason, trigger: record }
+  }
+
+  /**
+   * File a report against the ticket a bot is working on.
+   * @param botId - reporting bot.
+   * @param report - { kind, summary }.
+   * @returns The ticket with its derived stage.
+   */
+  async reportTicket(botId, report) {
+    const kind = REPORT_KINDS.includes(report?.kind) ? report.kind : 'progress'
+    return this.mutate(async (state) => {
+      const owned = state.assignments
+        .filter(record => record.botId === botId && record.status === 'sent')
+        .at(-1)
+      if (owned === undefined) throw new Error('this bot has no ticket in flight')
+      owned.report = { kind, summary: text(report?.summary, '', 1200), at: Date.now() }
+      if (kind === 'dropped') {
+        owned.status = 'done'
+        owned.finishedAt = Date.now()
+      }
+      if (kind === 'failed') {
+        owned.status = 'failed'
+        owned.finishedAt = Date.now()
+        owned.error = owned.report.summary || 'the bot reported failure'
+      }
+      await this.write(state)
+      return { ...owned, stage: this.stageOf(owned) }
+    })
+  }
+
+  /**
+   * Stop a ticket: a person's decision, which also clears any queued delivery.
+   * @param id - ticket id.
+   * @param reason - why it was stopped.
+   * @returns The ticket.
+   */
+  async stopTicket(id, reason) {
+    const stopped = await this.transition(id, ['proposed', 'sent'], 'cancelled', text(reason, 'stopped by a person', 300), true)
+    return { ...stopped, stage: this.stageOf(stopped) }
+  }
+
+  /**
+   * Put a blocked or failed ticket back in the queue for another attempt.
+   * @param id - ticket id.
+   * @returns The ticket.
+   */
+  async retryTicket(id) {
+    const retried = await this.transition(id, ['failed', 'cancelled'], 'proposed', '', true)
+    return { ...retried, stage: this.stageOf(retried) }
+  }
+
+  /**
+   * Update the policy and bump its version. A change never revokes a live
+   * ticket: the version it was accepted under stays on the record.
+   * @param patch - partial policy.
+   * @returns The stored policy.
+   */
+  async setPolicy(patch) {
+    return this.mutate(async (state) => {
+      const current = this.normalizePolicy(state.policy)
+      const next = this.normalizePolicy({
+        ...current,
+        ...patch,
+        version: current.version + 1,
+        updatedAt: Date.now(),
+      })
+      // A version of zero means "never written"; the first real save is version 1.
+      if (next.version < 2) next.version = 1
+      state.policy = next
+      await this.write(state)
+      return next
+    })
+  }
+
+  /**
+   * Queue one durable effect. Delivery is attempted inline first; this covers the
+   * case where it failed or the Host stopped between accepting and handing over.
+   * @param kind - effect kind (currently `deliver`).
+   * @param payload - effect data.
+   * @returns The stored effect.
+   */
+  async enqueueEffect(kind, payload) {
+    return this.mutate(async (state) => {
+      const effect = {
+        id: randomUUID().slice(0, 8),
+        kind: text(kind, 'deliver', 40),
+        payload: payload ?? {},
+        attempts: 0,
+        dueAt: Date.now(),
+        lastError: '',
+      }
+      state.effects = [...(state.effects ?? []), effect].slice(-50)
+      await this.write(state)
+      return effect
+    })
+  }
+
+  /**
+   * Run the effects whose backoff has elapsed. A failure doubles the wait up to
+   * one minute and keeps the effect; success removes it.
+   * @returns How many effects ran and how many remain.
+   */
+  async runEffects() {
+    await this.load()
+    const due = (this.state?.effects ?? []).filter(effect => effect.dueAt <= Date.now())
+    let ran = 0
+    for (const effect of due) {
+      ran += 1
+      try {
+        if (effect.kind === 'deliver') {
+          await this.dispatch(String(effect.payload?.ticketId ?? ''))
+        }
+        await this.mutate(async (state) => {
+          state.effects = (state.effects ?? []).filter(entry => entry.id !== effect.id)
+          await this.write(state)
+        })
+      } catch (error) {
+        await this.mutate(async (state) => {
+          const entry = (state.effects ?? []).find(candidate => candidate.id === effect.id)
+          if (entry !== undefined) {
+            entry.attempts = Number(entry.attempts ?? 0) + 1
+            entry.lastError = String(error?.message ?? error).slice(0, 300)
+            entry.dueAt = Date.now() + Math.min(60_000, 2 ** Math.min(entry.attempts, 5) * 1000)
+          }
+          await this.write(state)
+        })
+      }
+    }
+    return { ran, remaining: (this.state?.effects ?? []).length }
+  }
+
+  /**
+   * Rebase the policy version after loading, so a save is always visible in polls.
+   * @returns The current policy.
+   */
+  policy() {
+    return this.normalizePolicy(this.state?.policy)
   }
 
   /**
@@ -958,6 +1365,21 @@ class TeamStore {
       if (agent !== undefined) {
         await this.settle(record.id, 'done')
         continue
+      }
+      // The Host died with this ticket in flight. Hand it back with a recovery
+      // note instead of pretending it finished: the directory and the session
+      // survived, so the bot can pick the work up where it stopped.
+      if (bot !== undefined && typeof bot.sessionId === 'string' && bot.sessionId !== '') {
+        try {
+          await this.deliver(bot, {
+            ...record,
+            task: `你有一张未完成的工单（Host 重启前在跑）：\n${record.task}`,
+          })
+          continue
+        } catch (error) {
+          await this.settle(record.id, 'failed', `the Host restarted and the recovery note could not be delivered: ${String(error?.message ?? error)}`)
+          continue
+        }
       }
       await this.settle(record.id, 'failed', 'the Host restarted before this finished')
     }
@@ -1164,6 +1586,23 @@ async function dispatchRequest(request, store) {
       else if (op === 'reopen') result = { assignment: await store.reopen(String(body.assignmentId ?? '')) }
       else if (op === 'restart') result = { bot: await store.restart(String(body.botId ?? '')) }
       else if (op === 'open') result = { bot: await store.openSession(String(body.botId ?? '')) }
+      else if (op === 'trigger') {
+        const outcome = await store.acceptTrigger({
+          source: body.source ?? 'http',
+          actor: body.actor ?? '',
+          text: body.text ?? '',
+          threadKey: body.threadKey,
+          botId: body.botId,
+          title: body.title,
+        })
+        if (outcome.disposition === 'refused') result = { refused: true, reason: outcome.reason, trigger: outcome.trigger }
+        else result = { disposition: outcome.disposition, ticket: outcome.ticket }
+      }
+      else if (op === 'report') result = { ticket: await store.reportTicket(String(body.botId ?? ''), body.report ?? body) }
+      else if (op === 'stop') result = { ticket: await store.stopTicket(String(body.ticketId ?? body.assignmentId ?? ''), body.reason) }
+      else if (op === 'retry') result = { ticket: await store.retryTicket(String(body.ticketId ?? '')) }
+      else if (op === 'policy') result = { policy: await store.setPolicy(body.patch ?? body) }
+      else if (op === 'runEffects') result = await store.runEffects()
       else return reply(400, { ok: false, error: `unknown op "${op}"` })
       return reply(200, { ok: true, ...result, state: store.snapshot() })
     }
@@ -1414,6 +1853,56 @@ function teamTools(store, unattended) {
       },
     },
     {
+      name: 'team_report',
+      description: 'Report on the ticket you are working on: progress, waiting, ready (a person should look), blocked, failed, or dropped. The panel shows the stage this produces, and a blocked or failed ticket waits for a person to write on its thread.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { type: 'string', enum: REPORT_KINDS, description: 'What the ticket is doing now.' },
+          summary: { type: 'string', description: 'One or two sentences a person can act on.' },
+        },
+        required: ['kind'],
+      },
+      output: textOutput,
+      async execute(args) {
+        const caller = store.botBySession(store.initiator?.()?.session?.id)
+        const botId = String(args?.botId ?? caller?.id ?? '')
+        if (botId === '') throw new Error('team_report needs the bot filing it (call it from that bot\'s own Session)')
+        const ticket = await store.reportTicket(botId, { kind: String(args?.kind ?? 'progress'), summary: String(args?.summary ?? '') })
+        return { ticket: { id: ticket.id, botId: ticket.botId, stage: ticket.stage, report: ticket.report } }
+      },
+    },
+    {
+      name: 'team_trigger',
+      description: 'File an event as if a source had delivered it: the policy gate decides whether it becomes a ticket, joins its thread, or is refused. Use it to hand work to the team from a webhook, a schedule, or another agent.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          text: { type: 'string', description: 'What is being asked, in the words of whoever asked.' },
+          actor: { type: 'string', description: 'Who originated it, for the policy gate.' },
+          threadKey: { type: 'string', description: 'Thread this belongs to, e.g. "gh:owner/repo#12". Reuse a key to continue that thread.' },
+          botId: { type: 'string', description: 'Optional: the bot that should take it.' },
+          source: { type: 'string', enum: SOURCE_KINDS, description: 'Which source delivered it (defaults to tool).' },
+        },
+        required: ['text'],
+      },
+      output: textOutput,
+      async execute(args) {
+        await store.load()
+        const outcome = await store.acceptTrigger({
+          source: String(args?.source ?? 'tool'),
+          actor: String(args?.actor ?? store.botBySession(store.initiator?.()?.session?.id)?.name ?? 'owner'),
+          text: String(args?.text ?? ''),
+          threadKey: args?.threadKey,
+          botId: args?.botId,
+        })
+        if (outcome.disposition === 'refused') return { refused: true, reason: outcome.reason }
+        return { disposition: outcome.disposition, ticket: outcome.ticket }
+      },
+    },
+    {
       name: 'team_status',
       description: 'Report what every bot is doing right now and the state of recent assignments. Use it before telling anyone that a bot is working, finished, or blocked.',
       parameters: { type: 'object', additionalProperties: false, properties: {} },
@@ -1537,6 +2026,14 @@ export function apply(ctx, config = {}) {
     path: API_PREFIX,
     handler: (req, res) => handle(req, res, store),
   }), 'bots-team: roster endpoint')
+
+  // Durable effects: a delivery that could not start is retried on a timer until
+  // it succeeds, instead of waiting for someone to click dispatch again.
+  const pump = setInterval(() => {
+    void store.runEffects().catch(error => warn(`bots-team: effect pump (${String(error?.message ?? error)})`))
+  }, 5000)
+  pump.unref?.()
+  ctx.effect(() => () => clearInterval(pump), 'bots-team: effect pump')
 
   // One shared Workspace means the working directory no longer identifies the
   // bot, so each Session's persona is contributed by a section that reads the

@@ -83,7 +83,7 @@ persona. The persona is what the bot follows, and it can be rewritten any time.
 
 ## What the agent sees
 
-The host backend also registers six tools, so an agent can manage the same roster:
+The host backend also registers eight tools, so an agent can manage the same roster:
 
 | Tool | What it does |
 |---|---|
@@ -91,8 +91,10 @@ The host backend also registers six tools, so an agent can manage the same roste
 | `team_hire` | Adds a bot with a name, role, persona, and emoji, and writes its folder. |
 | `team_brief` | Rewrites one bot's persona or role. |
 | `team_fire` | Removes a bot from the roster; its folder stays on disk. |
-| `team_assign` | Records assignments for named bots; delivers them only in unattended mode. |
+| `team_assign` | Hands work to named bots: the chief's own call delivers, any other Session only proposes. |
 | `team_status` | Reports each bot's session, live agent, and recent assignments. |
+| `team_report` | Files a report on the ticket this bot is working on, which moves its stage. |
+| `team_trigger` | Files an event through the policy gate: it opens a ticket, continues its thread, or is refused. |
 
 ## Where the data lives
 

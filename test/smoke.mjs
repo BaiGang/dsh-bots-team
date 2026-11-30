@@ -137,13 +137,13 @@ const request = (pathname, init = {}) => host.dispatchRequest({
 const post = (body, headers = { 'content-type': 'application/json' }) =>
   request('/bots-team/api/bots', { method: 'POST', headers, body: JSON.stringify(body) })
 
-await check('registers one prefix route, six tools, and the standing team note', async () => {
+await check('registers one prefix route, eight tools, and the standing team note', async () => {
   assert.equal(routes.length, 1)
   assert.equal(routes[0].kind, 'prefix')
   assert.equal(routes[0].path, '/bots-team/api')
   assert.equal(typeof routes[0].handler, 'function', 'writes need a handler; a resource only sees GET and HEAD')
   assert.deepEqual(tools.map(tool => tool.name),
-    ['team_roster', 'team_hire', 'team_brief', 'team_fire', 'team_assign', 'team_status'])
+    ['team_roster', 'team_hire', 'team_brief', 'team_fire', 'team_assign', 'team_report', 'team_trigger', 'team_status'])
   assert.doesNotThrow(() => JSON.stringify(tools[0].parameters))
   assert.deepEqual(sections.map(section => section.name), ['bots-team/persona', 'bots-team'])
 })
@@ -288,22 +288,36 @@ await check('dispatch needs a session before it can wake a bot', async () => {
   assert.ok(record, 'the chief proposal is on the served roster')
   const attempted = await wirePost({ op: 'dispatch', assignmentId: record.id })
   assert.equal(attempted.body.ok, true)
-  assert.equal(attempted.body.assignment.status, 'failed')
+  assert.equal(attempted.body.assignment.status, 'proposed', 'the ticket stays queued instead of failing')
   assert.match(attempted.body.assignment.error, /no session yet/u)
+  const state2 = (await wire('/bots-team/api/state')).body.state
+  assert.ok(state2.effects.some(effect => effect.kind === 'deliver' && effect.payload.ticketId === record.id),
+    'and a delivery retry is queued')
+
+  // Once the bot has a conversation, the queued effect delivers the ticket.
+  await wirePost({ op: 'bind', botId: record.botId, sessionId: `sess-retry-${record.botId}` })
+  const ran = await wirePost({ op: 'runEffects' })
+  assert.equal(ran.status, 200)
+  const state3 = (await wire('/bots-team/api/state')).body.state
+  const delivered = state3.assignments.find(candidate => candidate.id === record.id)
+  assert.equal(delivered.status, 'sent')
+  assert.equal(state3.effects.length, 0, 'the effect is gone once it succeeded')
 })
 
 await check('a dispatched task lands as a user message in the bot session', async () => {
   await wirePost({ op: 'bind', botId: 'scout', sessionId: 'sess-scout' })
   const proposed = await wirePost({ op: 'propose', items: [{ botId: 'scout', task: '核对表 2 的数字。' }], source: 'chief' })
   const record = proposed.body.assignments[0]
+  const before = delivered.length
   const dispatched = await wirePost({ op: 'dispatch', assignmentId: record.id })
   assert.equal(dispatched.status, 200)
   assert.equal(dispatched.body.assignment.status, 'sent')
-  assert.equal(delivered.length, 1)
-  assert.equal(delivered[0].sessionId, 'sess-scout')
-  assert.equal(delivered[0].message.role, 'user')
-  assert.equal(delivered[0].message.content[0].text, '核对表 2 的数字。')
-  assert.equal(delivered[0].message.source.kind, 'team-assign')
+  assert.equal(delivered.length, before + 1)
+  assert.equal(delivered.at(-1).sessionId, 'sess-scout')
+  assert.equal(delivered.at(-1).message.role, 'user')
+  assert.ok(delivered.at(-1).message.content[0].text.startsWith('核对表 2 的数字。'), 'the task body reaches the bot')
+  assert.match(delivered.at(-1).message.content[0].text, /工作目录：/u, 'and the ticket directory is named in it')
+  assert.equal(delivered.at(-1).message.source.kind, 'team-assign')
   releaseIdle()
   await new Promise(resolve => setTimeout(resolve, 10))
   const after = (await wire('/bots-team/api/state')).body.state
@@ -385,6 +399,87 @@ await check('a resumed session replaces its handle instead of leaking one', asyn
   store.releaseHandle('sess-a')
   assert.equal(disposed.length, 2)
   assert.equal(store.handles.size, 0)
+  await rm(dir, { recursive: true, force: true })
+})
+
+await check('a trigger is gated by policy, threads onto its key, and opens a ticket', async () => {
+  const dir = await tempDir('bots-team-trigger-')
+  const store = new host.TeamStore(dir, () => {})
+  store.workspaces = { create: async () => undefined, list: () => [], delete: async () => false }
+  store.sessions = { get: () => undefined }
+  store.sessionTitle = { rename: () => ({}) }
+  await store.load()
+
+  // 1. the default policy is "ask": the ticket queues.
+  const first = await store.acceptTrigger({ source: 'http', actor: 'owner', text: '修一下登录页', threadKey: 'gh:1' })
+  assert.equal(first.disposition, 'queued')
+  assert.equal(first.ticket.stage, 'queued')
+  assert.equal(first.ticket.threadKey, 'gh:1')
+  assert.equal(first.ticket.basis.strength, 'explicit')
+
+  // 2. a second trigger on the same thread fans out instead of opening a ticket.
+  const second = await store.acceptTrigger({ source: 'http', actor: 'owner', text: '另外把文案也改了', threadKey: 'gh:1' })
+  assert.equal(second.disposition, 'fanned-out')
+  assert.equal(second.ticket.id, first.ticket.id)
+  assert.match(second.ticket.task, /另外把文案也改了/u)
+
+  // 3. an actor outside the allow list is refused, and the refusal is recorded.
+  await store.setPolicy({ actors: ['owner'] })
+  const refused = await store.acceptTrigger({ source: 'http', actor: 'stranger', text: '我也可以派活', threadKey: 'gh:2' })
+  assert.equal(refused.disposition, 'refused')
+  assert.match(refused.reason, /not allowed/u)
+  const state = await store.load()
+  assert.ok(state.triggers.some(entry => entry.disposition === 'refused'), 'the refusal is auditable')
+
+  // 4. a disabled source refuses everything; policy changes bump the version.
+  await store.setPolicy({ sources: { http: { enabled: false } } })
+  const off = await store.acceptTrigger({ source: 'http', actor: 'owner', text: '还能派吗', threadKey: 'gh:3' })
+  assert.equal(off.disposition, 'refused')
+  assert.match(off.reason, /is off/u)
+  assert.ok(store.policy().version >= 2)
+  await rm(dir, { recursive: true, force: true })
+})
+
+await check('a bot report moves the ticket stage, and a person resumes a blocked one', async () => {
+  const dir = await tempDir('bots-team-report-')
+  const store = new host.TeamStore(dir, () => {})
+  store.workspaces = { create: async () => undefined, list: () => [], delete: () => false }
+  store.sessions = { get: () => undefined }
+  store.sessionTitle = { rename: () => ({}) }
+  store.deliver = async () => {}
+  await store.load()
+  await store.bind('scout', 'sess-report')
+  const ticket = (await store.acceptTrigger({ source: 'http', actor: 'owner', text: '做点事', threadKey: 'gh:9' })).ticket
+  await store.dispatch(ticket.id)
+
+  const progress = await store.reportTicket('scout', { kind: 'progress', summary: '读完了两个文件' })
+  assert.equal(progress.stage, 'working')
+  const blocked = await store.reportTicket('scout', { kind: 'blocked', summary: '缺少 API key' })
+  assert.equal(blocked.stage, 'blocked')
+
+  // A person's message on the thread lifts the block and the ticket is queued again.
+  const resumed = await store.acceptTrigger({ source: 'http', actor: 'owner', text: 'key 已经放到环境变量里了', threadKey: 'gh:9' })
+  assert.equal(resumed.disposition, 'fanned-out')
+  const afterWrite = (await store.load()).assignments.find(entry => entry.id === ticket.id)
+  assert.equal(afterWrite.report, undefined, 'the block is cleared by a person')
+  await rm(dir, { recursive: true, force: true })
+})
+
+await check('a stopped ticket stays stopped and is not delivered by a late effect', async () => {
+  const dir = await tempDir('bots-team-stop-')
+  const store = new host.TeamStore(dir, () => {})
+  store.workspaces = { create: async () => undefined, list: () => [], delete: () => false }
+  store.sessions = { get: () => undefined }
+  store.sessionTitle = { rename: () => ({}) }
+  let deliveries = 0
+  store.deliver = async () => { deliveries += 1 }
+  await store.load()
+  const ticket = (await store.acceptTrigger({ source: 'http', actor: 'owner', text: '不需要了', threadKey: 'gh:11' })).ticket
+  await store.stopTicket(ticket.id, 'changed my mind')
+  const stopped = (await store.load()).assignments.find(entry => entry.id === ticket.id)
+  assert.equal(stopped.status, 'cancelled')
+  await assert.rejects(() => store.dispatch(ticket.id), /cancelled/u, 'a stopped ticket cannot be dispatched')
+  assert.equal(deliveries, 0)
   await rm(dir, { recursive: true, force: true })
 })
 
@@ -471,15 +566,12 @@ await check('a panel click dispatches directly, and cancel drops a proposal', as
 await check('a failed delivery can be reopened and retried', async () => {
   const proposed = await wirePost({ op: 'propose', items: [{ botId: 'ledger', task: '需要一个会话。' }] })
   const id = proposed.body.assignments[0].id
-  const failed = await wirePost({ op: 'dispatch', assignmentId: id })
-  assert.equal(failed.body.assignment.status, 'failed')
-  const reopened = await wirePost({ op: 'reopen', assignmentId: id })
-  assert.equal(reopened.body.assignment.status, 'proposed')
-  assert.equal(reopened.body.assignment.error, '')
+  const held = await wirePost({ op: 'dispatch', assignmentId: id })
+  assert.equal(held.body.assignment.status, 'proposed', 'the ticket waits instead of failing')
   await wirePost({ op: 'bind', botId: 'ledger', sessionId: 'sess-ledger' })
   const retried = await wirePost({ op: 'dispatch', assignmentId: id })
-  assert.equal(retried.body.assignment.status, 'sent', 'the same record dispatches after a retry')
-  const bad = await wirePost({ op: 'reopen', assignmentId: id })
+  assert.equal(retried.body.assignment.status, 'sent', 'the same record dispatches once the bot has a conversation')
+  const bad = await wirePost({ op: 'retry', ticketId: id })
   assert.equal(bad.status, 500)
   assert.match(bad.body.error, /sent/u)
 })
@@ -496,17 +588,19 @@ await check('the whole queue dispatches and cancels in one call', async () => {
   const all = await wirePost({ op: 'dispatchAll' })
   assert.equal(all.body.dispatched.length, 3)
   assert.equal(all.body.sent, 2, 'scout and forge have sessions')
-  assert.equal(all.body.failed, 1, 'a bot nobody opened has none')
   assert.equal(delivered.length, before + 2)
-  const open = (await wire('/bots-team/api/state')).body.state.assignments.filter(record => record.status === 'proposed')
-  assert.equal(open.length, 0, 'dispatchAll leaves nothing proposed')
+  const afterAll = (await wire('/bots-team/api/state')).body.state
+  const held = afterAll.assignments.filter(record => record.status === 'proposed')
+  assert.equal(held.length, 1, 'the session-less bot holds its ticket instead of failing it')
+  assert.match(held[0].error, /no session yet/u)
+  assert.ok(afterAll.effects.some(effect => effect.payload.ticketId === held[0].id), 'and a retry is queued')
 
   await wirePost({ op: 'propose', items: [
     { botId: 'scout', task: '待取消 1。' },
     { botId: 'forge', task: '待取消 2。' },
   ] })
   const cancelled = await wirePost({ op: 'cancelAll' })
-  assert.equal(cancelled.body.cancelled.length, 2)
+  assert.equal(cancelled.body.cancelled.length, 3, 'the two new proposals and the held ticket')
   assert.equal(cancelled.body.state.assignments.filter(record => record.status === 'proposed').length, 0)
 })
 
@@ -1341,6 +1435,28 @@ await check('the panel lists proposals and dispatches on a click', async () => {
   assert.match(controller.getSnapshot().toast, /Scout/u)
   const after = render()
   assert.equal(after.filter(node => node?.props?.className === 'bt-proposals').length, 0, 'the queue clears once sent')
+})
+
+await check('a live ticket shows its stage and can be stopped from the panel', async () => {
+  controller.set({
+    assignments: [
+      { id: 't1', botId: 'scout', botName: 'Scout', task: '核对表 2 的数字。', title: '核对表 2', status: 'sent', stage: 'blocked', report: { kind: 'blocked', summary: '缺少 API key' }, threadKey: 'gh:9', error: '' },
+    ],
+  })
+  const nodes = render()
+  assert.ok(nodes.includes('Tickets in flight'), 'the ticket strip renders')
+  assert.ok(nodes.some(node => node?.props?.className === 'bt-stage-badge' && node.props.children === 'blocked'), 'the stage label is shown')
+  assert.ok(nodes.some(node => node?.props?.className === 'bt-proposal-report' && node.props.children === '缺少 API key'), 'and the bot report')
+  assert.ok(nodes.some(node => node?.props?.className === 'bt-proposal-thread' && node.props.children === 'gh:9'), 'and the thread it came from')
+
+  const posts = []
+  globalThis.fetch = async (url, init) => {
+    posts.push(JSON.parse(init.body))
+    return { ok: true, status: 200, json: async () => ({ ok: true, ticket: { id: 't1', botName: 'Scout' }, state: { assignments: [], bots: controller.getSnapshot().bots } }) }
+  }
+  await controller.stopTicket('t1')
+  assert.deepEqual(posts[0], { op: 'stop', ticketId: 't1', reason: 'stopped from the panel' })
+  assert.equal(controller.getSnapshot().assignments.length, 0, 'the stopped ticket leaves the strip')
 })
 
 await check('the panel can assign directly from a bot, creating its session first', async () => {
