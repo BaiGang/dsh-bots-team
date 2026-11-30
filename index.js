@@ -1875,16 +1875,14 @@ function teamTools(store, unattended) {
         const items = (Array.isArray(args.assignments) ? args.assignments : [])
           .map(item => ({ botId: String(item?.botId ?? ''), task: String(item?.task ?? '') }))
         if (items.length === 0) throw new Error('team_assign needs at least one assignment')
-        const chiefCall0 = typeof store.isChiefCaller === 'function' && store.isChiefCaller()
-        const created = await store.propose(items, chiefCall0 ? 'chief' : 'session')
         // The chief of staff is the delegated dispatcher: its own call delivers.
-        // Any other Session is still a proposal the person confirms, and
-        // `unattended` remains the switch that lets every caller deliver.
-        const chiefCall = typeof store.isChiefCaller === 'function' && store.isChiefCaller()
-        if (unattended() || chiefCall) {
-          const delivered = []
-          for (const record of created) delivered.push(await store.dispatch(record.id))
-          return { mode: chiefCall && !unattended() ? 'dispatched' : 'unattended', assignments: delivered }
+        // Any other Session only proposes, unless `unattended` lets it deliver too.
+        const chiefCall = store.isChiefCaller() === true
+        const created = await store.propose(items, chiefCall ? 'chief' : 'session')
+        if (chiefCall || unattended()) {
+          const assignments = []
+          for (const record of created) assignments.push(await store.dispatch(record.id))
+          return { mode: chiefCall ? 'dispatched' : 'unattended', assignments }
         }
         return {
           mode: 'awaiting-confirmation',
@@ -2034,9 +2032,11 @@ export function apply(ctx, config = {}) {
   const root = typeof config?.dataDir === 'string' && config.dataDir.trim() !== ''
     ? path.resolve(config.dataDir)
     : path.join(harnessHome(), 'bots-team')
-  const unattended = () => config?.unattended === true
   const store = new TeamStore(root, warn)
-  store.unattended = unattended()
+  // Config decides the default; the store flag mirrors it so a caller (the
+  // snapshot, a test) sees one value and nothing can quietly disagree.
+  store.unattended = config?.unattended === true
+  const unattended = () => store.unattended === true
   store.agents = ctx.agents
   store.sessions = ctx.sessions
   store.sessionTitle = ctx.sessionTitle

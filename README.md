@@ -194,7 +194,7 @@ Other agents in DSH can inspect and manage your roster programmatically:
 | [`assets/`](assets/) | Storefront tile (`icon-180.png`) and its SVG source (`tile.svg`). |
 | [`icon.svg`](icon.svg) | Plugin icon, resolved through the `./icon` export. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Every released version with the notes that shipped with it. |
-| [`test/smoke.mjs`](test/smoke.mjs) | Headless test suite (68 checks covering both host and client). |
+| [`test/smoke.mjs`](test/smoke.mjs) | Headless test suite (69 checks covering both host and client). |
 
 **Zero external dependencies:** The host backend uses only Node.js built-ins so it runs across any DSH profile. The browser client imports only React from DSH's runtime module table.
 
@@ -203,7 +203,7 @@ Other agents in DSH can inspect and manage your roster programmatically:
 Run the smoke test suite:
 
 ```sh
-node test/smoke.mjs      # runs 68 checks; exits non-zero on failure
+node test/smoke.mjs      # runs 69 checks; exits non-zero on failure
 ```
 
 The suite drives the served handler through mocked Node request/response pairs (and a few cases through the transport-free dispatcher), exercises roster operations and all eight agent tools against a temporary directory, and loads `client.js` through a `__ModuleLoader__` stub with a lightweight React shim to assert rendered output and data flow — no browser required. It also guards against past regressions: a cleared Session binding cannot be resurrected by a stale snapshot, a persona never leaks to a Session outside the roster, and no brand-filled control hardcodes a white label.

@@ -735,6 +735,32 @@ await check('the chief dispatches directly while every other caller still propos
   hostCtx.agents.currentInitiator = () => undefined
 })
 
+await check('unattended mode widens delivery to every caller', async () => {
+  // A second host instance is the honest way to test the switch: it is config,
+  // read once at activation, and its tools talk to that instance's store.
+  const dir = await tempDir('bots-team-unattended-')
+  const localTools = []
+  const localCtx = {
+    ...hostCtx,
+    webServer: { register: () => () => {} },
+    tools: { register: (tool) => { localTools.push(tool); return () => {} } },
+    systemPrompt: { section: () => () => {} },
+  }
+  const workspaceCount = workspaces.length
+  host.apply(localCtx, { dataDir: dir, unattended: true })
+  const assign = localTools.find(tool => tool.name === 'team_assign')
+  assert.ok(assign, 'the unattended instance registers the tools')
+
+  localCtx.agents.currentInitiator = () => fakeAgent('sess-not-the-chief')
+  const run = await assign.execute({ assignments: [{ botId: 'scout', task: 'An unattended task.' }] }, {})
+  assert.equal(run.mode, 'unattended', 'a stranger delivers when the profile is unattended')
+  assert.equal(run.assignments.length, 1)
+  assert.equal(run.assignments[0].error !== '', true, 'the delivery still reports that the bot has no conversation')
+  // The fake registry is shared by every instance; leave it as the other checks expect.
+  workspaces.splice(workspaceCount)
+  rm(dir, { recursive: true, force: true })
+})
+
 await check('team_status reports sessions, live agents, and recent assignments', async () => {
   const status = tools.find(tool => tool.name === 'team_status')
   const report = await status.execute({}, {})
