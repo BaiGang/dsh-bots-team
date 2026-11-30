@@ -3,6 +3,37 @@
 Every released version, newest first. The same notes live on the
 [releases page](https://github.com/BaiGang/dsh-bots-team/releases).
 
+## v2.0.4 — locale parity is enforced (2026-11-30)
+
+**Locale parity is enforced, and the dead Chinese strings it found.**
+
+A missing key in one dictionary renders as the raw key for those users, and a placeholder that exists in one language but not the other silently drops a value. Both are now asserted, along with the fact that the two dictionaries carry exactly the same keys.
+
+It immediately caught the eight dead Chinese strings an earlier client cleanup had removed from English only — a small thing, but exactly the kind of drift that only shows up when someone switches language.
+
+69 headless checks.
+
+## v2.0.3 — the unattended switch is tested (2026-11-30)
+
+**The unattended switch is tested, and one caller check instead of two.**
+
+`unattended: true` is documented as "every caller delivers", and the suite only ever asserted the snapshot field — the branch that actually widens delivery had no test. It has one now, through a second host instance, because the switch is config read at activation: flipping a store by hand would have tested nothing.
+
+Production change: `team_assign` called `isChiefCaller()` twice and re-derived the mode label; it asks once and reports `dispatched` or `unattended` for what actually happened. `unattended` now reads the same flag the snapshot shows.
+
+69 headless checks.
+
+## v2.0.2 — auto mode no longer deadlocks (2026-11-30)
+
+**Auto mode never returned, and three smaller holes around it.**
+
+- **`mode: "auto"` deadlocked.** `acceptTrigger` called `dispatch()` inside its own mutation, and `mutate` queues behind itself — the outer call waited for a dispatch that waited for the outer call. Every auto-mode trigger hung until the request timed out. The mutation now returns a plan and the dispatch runs after it; the same applies to the follow-up delivery on a live thread. Reproduced first (a 4-second `Promise.race` returned nothing), then fixed and tested.
+- **A restart closed tickets that were waiting for a person.** The recovery pass saw an idle agent and marked the ticket `done`, silently dropping work whose last report was `ready`, `waiting` or `blocked`. Those keep their stage now.
+- **Hopeless effects retried forever.** A delivery whose ticket had since been stopped or finished backed off to a minute and repeated indefinitely. It is dropped once the ticket is no longer waiting.
+- **Errors carry a status.** Unknown ids are 404, a ticket in the wrong state is 409, bad input is 400, and everything unrecognised stays 500 — instead of every error being a server error.
+
+68 headless checks.
+
 ## v2.0.1 — cleanup and docs (2026-11-30)
 
 **One vocabulary, one intake, one lifecycle.** A behavior-preserving cleanup after the v2 layer landed.
