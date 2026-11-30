@@ -3,6 +3,20 @@
 Every released version, newest first. The same notes live on the
 [releases page](https://github.com/BaiGang/dsh-bots-team/releases).
 
+## v2.0.1 — cleanup and docs (2026-11-30)
+
+**One vocabulary, one intake, one lifecycle.** A behavior-preserving cleanup after the v2 layer landed.
+
+- **One stop, one retry.** `cancel`/`stop` were two methods doing the same thing, and `reopen`/`retry` two more. Now `stopTicket` and `retryTicket`; the old op names remain as aliases, and every response carries both `ticket` and `assignment` so the vocabulary can move without breaking a caller.
+- **One intake path.** `acceptTrigger` had the same refusal block written twice plus three early returns duplicating it. The gate is one expression and one branch; `findAssignment` (a pre-mutation check that could race) is gone.
+- **One stage formatter.** Eight copies of `{ ...record, stage: this.stageOf(record) }` became `withStage`.
+- **A follow-up reaches the bot.** A trigger on a live thread used to only append to the stored task, so a bot already working never learned about the addition; it now gets it as a message on the same ticket.
+- **Client:** removed an unused helper and eight dead locale strings; the proposals list reads the same queue the batch buttons use.
+
+Docs follow the code: one flow section instead of two overlapping ones, tickets and stages documented where they belong, the data layout includes policy, triggers, effects and ticket directories, limitations state what the gate and Stop actually do, and `docs/DESIGN-v2.md` records the wiring.
+
+65 headless checks.
+
 ## v2.0.0 — mini Super-agent: triggers, policy, tickets (2026-11-30)
 
 **A mini Super-agent on top of the roster.** The roster answered *who*; this adds the other half at the size one plugin can carry — how work arrives, what authorizes it, and what survives a crash. The design note is `docs/DESIGN-v2.md`.
