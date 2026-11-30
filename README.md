@@ -222,7 +222,7 @@ The suite drives the served handler through mocked Node request/response pairs (
 * **Firing does not archive:** Removing a bot leaves its Session in DSH's list. Only **Start a new conversation** archives a Session, and the archive is recoverable.
 * **Older conversations stay put:** A Session created before the shared Workspace keeps its own working directory and cannot join the group.
 * **A bot needs a conversation before dispatch:** The panel creates and binds one on the first dispatch. If that fails, the ticket is held and retried with backoff; the row keeps the reason and a **Retry** button.
-* **Completion is polled, not pushed:** The panel detects a finished assignment on its next refresh and shows a brief notice; notifications outside the panel are not yet supported.
+* **Completion is polled, not pushed:** The panel detects a finished ticket on its next refresh and shows a brief notice; notifications outside the panel are not yet supported.
 
 ## License
 

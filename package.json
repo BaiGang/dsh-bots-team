@@ -2,7 +2,7 @@
   "name": "dsh-bots-team",
   "version": "2.0.1",
   "type": "module",
-  "description": "A team of AI bots in the DeepSeek Harness left sidebar: every bot is a DSH Session with its own folder and persona, led by a chief of staff that hands work out.",
+  "description": "A team of AI bots in the DeepSeek Harness left sidebar: every bot is a DSH Session with its own folder and persona, a chief of staff hands work out, and triggers from webhooks or schedules become tickets behind a policy gate.",
   "license": "MIT",
   "author": "BaiGang",
   "keywords": [
@@ -10,7 +10,9 @@
     "dsh-plugin",
     "deepseek-harness",
     "ai-agents",
-    "chat"
+    "chat",
+    "tickets",
+    "orchestration"
   ],
   "homepage": "https://github.com/BaiGang/dsh-bots-team#readme",
   "repository": {
