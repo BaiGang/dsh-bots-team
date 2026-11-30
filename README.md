@@ -194,7 +194,7 @@ Other agents in DSH can inspect and manage your roster programmatically:
 | [`assets/`](assets/) | Storefront tile (`icon-180.png`) and its SVG source (`tile.svg`). |
 | [`icon.svg`](icon.svg) | Plugin icon, resolved through the `./icon` export. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Every released version with the notes that shipped with it. |
-| [`test/smoke.mjs`](test/smoke.mjs) | Headless test suite (65 checks covering both host and client). |
+| [`test/smoke.mjs`](test/smoke.mjs) | Headless test suite (68 checks covering both host and client). |
 
 **Zero external dependencies:** The host backend uses only Node.js built-ins so it runs across any DSH profile. The browser client imports only React from DSH's runtime module table.
 
@@ -203,7 +203,7 @@ Other agents in DSH can inspect and manage your roster programmatically:
 Run the smoke test suite:
 
 ```sh
-node test/smoke.mjs      # runs 65 checks; exits non-zero on failure
+node test/smoke.mjs      # runs 68 checks; exits non-zero on failure
 ```
 
 The suite drives the served handler through mocked Node request/response pairs (and a few cases through the transport-free dispatcher), exercises roster operations and all eight agent tools against a temporary directory, and loads `client.js` through a `__ModuleLoader__` stub with a lightweight React shim to assert rendered output and data flow — no browser required. It also guards against past regressions: a cleared Session binding cannot be resurrected by a stale snapshot, a persona never leaks to a Session outside the roster, and no brand-filled control hardcodes a white label.
@@ -213,6 +213,8 @@ The suite drives the served handler through mocked Node request/response pairs (
 * **One conversation per bot:** A ticket gets its own directory, but not its own Session — the bot works inside its single conversation. Splitting Sessions per ticket is the official prototype's model, and it conflicts with talking to a teammate.
 * **One shared working directory:** Every bot Session runs in the roster directory; if a bot changes its own working directory, it leaves the group. Ticket directories are created by the plugin, not by git worktrees.
 * **The gate is deterministic:** Policy checks sources, actors and mode. There is no second model call assessing whether a request deserves work; that judgement stays with you and the chief.
+* **No channel write-back:**
+* **Errors say whose fault it was:** the API answers 404 for an unknown id, 409 when a ticket is no longer in a state that allows the call, 400 for bad input, and 403 for a non-loopback or cross-origin caller.
 * **No channel write-back:** The panel is the reply surface. Posting a result back to the GitHub issue or chat that triggered it is the source's job, not the plugin's.* **Stopping closes the ticket, not the turn:** **Stop** ends the ticket; a turn the bot is already running finishes in its conversation.
 * **No channel write-back:** The panel is the reply surface. Posting a result back to the GitHub issue or chat that triggered it is the source's job, not the plugin's.
 * **Requires HTTP loopback:** Desktop shells serving the UI over `file://` cannot reach `/bots-team/api` (the panel displays an explicit notice in this environment).

@@ -965,47 +965,43 @@ class TeamStore {
       ? `unknown source "${source}"`
       : (body === '' ? 'empty trigger text' : '')
     if (invalid !== '') return this.noteTrigger({ source, actor, threadKey, disposition: 'refused', reason: invalid })
-    return this.mutate(async (state) => {
+
+    // Everything that touches the store happens inside this one mutation; what
+    // needs another mutation (dispatch, a follow-up turn) is returned as a plan
+    // and run after it, or `mutate` would wait on itself and never return.
+    const plan = await this.mutate(async (state) => {
       const policy = this.normalizePolicy(state.policy)
       const refusal = policy.sources[source]?.enabled === false
         ? `source "${source}" is off`
         : (policy.actors.length > 0 && !policy.actors.includes(actor)
             ? `actor "${actor || 'unknown'}" is not allowed`
             : '')
+      const record = this.recordTrigger({ source, actor, threadKey, disposition: 'accepted', reason: refusal })
       if (refusal !== '') {
-        const record = this.recordTrigger({ source, actor, threadKey, disposition: 'refused', reason: refusal })
+        record.disposition = 'refused'
         state.triggers = [...state.triggers, record].slice(-TRIGGER_LIMIT)
         await this.write(state)
         return { disposition: 'refused', reason: refusal, trigger: record }
       }
 
-      // A thread with an ended ticket resumes it; a thread with a live ticket
-      // receives the text as an extra input instead of opening a second one.
-      const onThread = state.assignments.filter(record => record.threadKey === threadKey)
-      const live = onThread.find(record => record.status === 'proposed' || record.status === 'sent')
-      const record = this.recordTrigger({ source, actor, threadKey, disposition: 'accepted' })
-      state.triggers.push(record)
+      // A thread with a live ticket receives the text as extra input; one with an
+      // ended ticket resumes it; otherwise a new ticket is opened.
+      const onThread = state.assignments.filter(entry => entry.threadKey === threadKey)
+      const live = onThread.find(entry => entry.status === 'proposed' || entry.status === 'sent')
+      state.triggers = [...state.triggers, record].slice(-TRIGGER_LIMIT)
       if (live !== undefined) {
         live.task = text(`${live.task}\n\n${body}`, live.task, 4000)
         live.report = undefined
         live.basis = live.basis ?? { via: 'followup', strength: 'explicit', policyVersion: policy.version, rules: [] }
         record.disposition = 'fanned-out'
         record.ticketId = live.id
-        state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
         await this.write(state)
-        // A ticket already in the bot's hands has to learn about the addition;
-        // a queued one carries it in its task text and will be dispatched with it.
-        if (live.status === 'sent') {
-          const bot = state.bots.find(candidate => candidate.id === live.botId)
-          if (bot !== undefined && this.deliver !== undefined && typeof bot.sessionId === 'string' && bot.sessionId !== '') {
-            try {
-              await this.deliver(bot, { ...live, task: `同一张工单的补充输入：\n${body}` })
-            } catch (error) {
-              this.warn(`bots-team: could not deliver a follow-up (${String(error?.message ?? error)})`)
-            }
-          }
+        return {
+          disposition: 'fanned-out',
+          ticket: this.withStage(live),
+          // A ticket already in the bot's hands has to hear about the addition.
+          followup: live.status === 'sent' ? { botId: live.botId, ticket: this.withStage(live), text: body } : undefined,
         }
-        return { disposition: 'fanned-out', ticket: this.withStage(live) }
       }
       const ended = onThread.filter(entry => entry.status === 'done' || entry.status === 'failed' || entry.status === 'cancelled').at(-1)
       if (ended !== undefined) {
@@ -1018,9 +1014,8 @@ class TeamStore {
         ended.basis = ended.basis ?? { via: 'followup', strength: 'explicit', policyVersion: policy.version, rules: [] }
         record.disposition = 'resumed'
         record.ticketId = ended.id
-        state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
         await this.write(state)
-        return { disposition: 'resumed', ticket: this.withStage(ended) }
+        return { disposition: 'resumed', ticket: this.withStage(ended), dispatch: policy.mode === 'auto' ? ended.id : undefined }
       }
 
       const bot = state.bots.find(candidate => candidate.id === wantedBot)
@@ -1028,7 +1023,6 @@ class TeamStore {
       if (bot === undefined) {
         record.disposition = 'refused'
         record.reason = 'no bot to do the work'
-        state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
         await this.write(state)
         return { disposition: 'refused', reason: record.reason }
       }
@@ -1046,17 +1040,36 @@ class TeamStore {
         dir: path.join(this.root, 'work', bot.id, 'pending'),
         createdAt: Date.now(),
       })
-      state.assignments.push(ticket)
-      state.assignments = state.assignments.slice(-ASSIGNMENT_LIMIT)
+      state.assignments = [...state.assignments, ticket].slice(-ASSIGNMENT_LIMIT)
       record.ticketId = ticket.id
-      state.triggers = state.triggers.slice(-TRIGGER_LIMIT)
       await this.write(state)
-      if (policy.mode === 'auto') {
-        const sent = await this.dispatch(ticket.id)
-        return { disposition: 'dispatched', ticket: sent }
+      return {
+        disposition: policy.mode === 'auto' ? 'dispatched' : 'queued',
+        ticket: this.withStage(ticket),
+        dispatch: policy.mode === 'auto' ? ticket.id : undefined,
       }
-      return { disposition: 'queued', ticket: { ...ticket, stage: 'queued' } }
-    }).then(result => result)
+    })
+
+    if (plan.followup !== undefined) await this.deliverFollowup(plan.followup)
+    if (plan.dispatch !== undefined) return { disposition: 'dispatched', ticket: this.withStage(await this.dispatch(plan.dispatch)) }
+    return { disposition: plan.disposition, reason: plan.reason, trigger: plan.trigger, ticket: plan.ticket }
+  }
+
+  /**
+   * Deliver an addition to a ticket the bot is already holding, and warn rather
+   * than throw: the ticket itself is already recorded.
+   * @param followup - { botId, ticket, text }.
+   */
+  async deliverFollowup(followup) {
+    await this.load()
+    const bot = this.state?.bots.find(candidate => candidate.id === followup.botId)
+    if (bot === undefined || this.deliver === undefined) return
+    if (typeof bot.sessionId !== 'string' || bot.sessionId === '') return
+    try {
+      await this.deliver(bot, { ...followup.ticket, task: `同一张工单的补充输入：\n${followup.text}` })
+    } catch (error) {
+      this.warn(`bots-team: could not deliver a follow-up (${String(error?.message ?? error)})`)
+    }
   }
 
   /**
@@ -1192,11 +1205,20 @@ class TeamStore {
           await this.write(state)
         })
       } catch (error) {
+        const message = String(error?.message ?? error)
+        // A ticket that is no longer waiting (stopped, finished, or already
+        // dispatched) can never be delivered by retrying: drop the effect.
+        const hopeless = /not waiting|unknown assignment|is cancelled|is done/u.test(message)
         await this.mutate(async (state) => {
+          if (hopeless) {
+            state.effects = (state.effects ?? []).filter(candidate => candidate.id !== effect.id)
+            await this.write(state)
+            return
+          }
           const entry = (state.effects ?? []).find(candidate => candidate.id === effect.id)
           if (entry !== undefined) {
             entry.attempts = Number(entry.attempts ?? 0) + 1
-            entry.lastError = String(error?.message ?? error).slice(0, 300)
+            entry.lastError = message.slice(0, 300)
             entry.dueAt = Date.now() + Math.min(60_000, 2 ** Math.min(entry.attempts, 5) * 1000)
           }
           await this.write(state)
@@ -1359,7 +1381,10 @@ class TeamStore {
       const agent = typeof bot?.sessionId === 'string' ? this.agentFor(bot.sessionId) : undefined
       if (agent !== undefined && agent.status !== 'idle') continue
       if (agent !== undefined) {
-        await this.settle(record.id, 'done')
+        // A report that asks for a person survives the restart: marking it done
+        // would silently drop work that was waiting on an answer.
+        const waiting = record.report?.kind === 'ready' || record.report?.kind === 'waiting' || record.report?.kind === 'blocked'
+        if (!waiting) await this.settle(record.id, 'done')
         continue
       }
       // The Host died with this ticket in flight. Hand it back with a recovery
@@ -1609,8 +1634,23 @@ async function dispatchRequest(request, store) {
     }
     return reply(404, { ok: false, error: `no route ${route}` })
   } catch (error) {
-    return reply(500, { ok: false, error: String(error?.message ?? error) })
+    return reply(statusOf(error), { ok: false, error: String(error?.message ?? error) })
   }
+}
+
+/**
+ * Map a thrown message onto an HTTP status. The store throws plain Errors, so the
+ * wording is the only signal; anything unrecognised stays a server error rather
+ * than being dressed up as the caller's fault.
+ * @param error - thrown value.
+ * @returns 404 for an unknown id, 409 for a state conflict, 400 for bad input.
+ */
+function statusOf(error) {
+  const message = String(error?.message ?? error)
+  if (/^unknown /u.test(message)) return 404
+  if (/, not (waiting|failed|proposed|sent|done|cancelled|failed or cancelled)/u.test(message)) return 409
+  if (/needs a |is not allowed|is off|empty |unknown source|no bot to do the work/u.test(message)) return 400
+  return 500
 }
 
 /**

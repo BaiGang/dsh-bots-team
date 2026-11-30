@@ -242,13 +242,31 @@ await check('rejects unknown operations, wrong methods, and unsafe requests', as
   const crossOrigin = { 'content-type': 'application/json', origin: 'http://evil.test', host: '127.0.0.1:58595' }
   assert.equal((await post({ op: 'create' }, crossOrigin)).status, 403)
   const sameOrigin = { 'content-type': 'application/json', origin: 'http://127.0.0.1:58595', host: '127.0.0.1:58595' }
-  assert.equal((await post({ op: 'create' }, sameOrigin)).status, 500, 'same-origin is admitted and then fails validation')
+  assert.equal((await post({ op: 'create' }, sameOrigin)).status, 400, 'same-origin is admitted and then fails validation')
   assert.equal((await request('/bots-team/api/nope')).status, 404)
+})
+
+await check('a status code says whose fault it was', async () => {
+  assert.equal((await post({ op: 'stop', ticketId: 'nope' })).status, 404, 'unknown id')
+
+  const unknownSource = await post({ op: 'trigger', text: 'x', source: 'nowhere' })
+  assert.equal(unknownSource.status, 200, 'a refusal is an answer, not a crash')
+  assert.equal(unknownSource.body.refused, true)
+
+  // With an allow list in force, a stranger is refused and the person is not.
+  await post({ op: 'policy', patch: { actors: ['owner'] } })
+  const ghost = await post({ op: 'trigger', text: 'x', actor: 'ghost', threadKey: 'gh:denied' })
+  assert.equal(ghost.body.refused, true)
+  assert.match(ghost.body.reason, /not allowed/u)
+  const allowed = await post({ op: 'trigger', text: '允许的活', actor: 'owner', threadKey: 'gh:allowed' })
+  assert.equal(allowed.body.disposition, 'queued')
+  await post({ op: 'cancel', ticketId: allowed.body.ticket.id })
+  await post({ op: 'policy', patch: { actors: [] } })
 })
 
 await check('reports a bot it cannot find instead of throwing', async () => {
   const { status, body } = await post({ op: 'delete', botId: 'nobody' })
-  assert.equal(status, 500)
+  assert.equal(status, 404, 'an unknown id is not a server error')
   assert.match(body.error, /unknown bot/u)
 })
 
@@ -334,7 +352,7 @@ await check('a dispatch can only be claimed once, even when two clicks race', as
     wirePost({ op: 'dispatch', assignmentId: id }),
   ])
   const codes = [first.status, second.status].sort()
-  assert.deepEqual(codes, [200, 500], 'the second caller is refused instead of sending again')
+  assert.deepEqual(codes, [200, 409], 'the second caller is refused instead of sending again')
   assert.equal(delivered.length - before, 1, 'the bot received exactly one task')
   releaseIdle()
 })
@@ -469,6 +487,65 @@ await check('a bot report moves the ticket stage, and a person resumes a blocked
   await rm(dir, { recursive: true, force: true })
 })
 
+await check('auto mode dispatches on arrival without deadlocking the mutation queue', async () => {
+  const dir = await tempDir('bots-team-auto-')
+  const store = new host.TeamStore(dir, () => {})
+  store.workspaces = { create: async () => undefined, list: () => [], delete: () => false }
+  store.sessions = { get: () => undefined }
+  store.sessionTitle = { rename: () => ({}) }
+  let delivered = 0
+  store.deliver = async () => { delivered += 1 }
+  await store.load()
+  await store.bind('scout', 'sess-auto')
+  await store.setPolicy({ mode: 'auto', actors: ['owner'] })
+
+  // `dispatch` mutates too, so a trigger that dispatched inside its own mutation
+  // would wait for the queue it is holding and never return.
+  const outcome = await Promise.race([
+    store.acceptTrigger({ source: 'http', actor: 'owner', text: '到点就开干', threadKey: 'gh:auto' }),
+    new Promise(resolve => setTimeout(() => resolve('timeout'), 3000)),
+  ])
+  assert.notEqual(outcome, 'timeout', 'the trigger returns instead of hanging')
+  assert.equal(outcome.disposition, 'dispatched')
+  assert.equal(outcome.ticket.status, 'sent')
+  assert.equal(delivered, 1, 'and the bot received it')
+
+  // The same in `ask` mode: queued, no delivery.
+  await store.setPolicy({ mode: 'ask' })
+  const queued = await store.acceptTrigger({ source: 'http', actor: 'owner', text: '等我确认', threadKey: 'gh:ask' })
+  assert.equal(queued.disposition, 'queued')
+  assert.equal(queued.ticket.status, 'proposed')
+  assert.equal(delivered, 1)
+  await rm(dir, { recursive: true, force: true })
+})
+
+await check('a restart does not close a ticket that waits for a person', async () => {
+  const dir = await tempDir('bots-team-recover-')
+  const store = new host.TeamStore(dir, () => {})
+  store.workspaces = { create: async () => undefined, list: () => [], delete: () => false }
+  store.sessions = { get: () => undefined }
+  store.sessionTitle = { rename: () => ({}) }
+  await store.load()
+  await store.bind('scout', 'sess-recover')
+  store.deliver = async () => {}
+  const ticket = (await store.acceptTrigger({ source: 'http', actor: 'owner', text: '等我回答', threadKey: 'gh:r' })).ticket
+  await store.dispatch(ticket.id)
+  await store.reportTicket('scout', { kind: 'ready', summary: '改完了，请复核' })
+
+  // A fresh store sees the ticket in flight and an idle agent — the restart path.
+  const restarted = new host.TeamStore(dir, () => {})
+  restarted.workspaces = store.workspaces
+  restarted.sessions = store.sessions
+  restarted.sessionTitle = store.sessionTitle
+  restarted.agentFor = () => ({ status: 'idle' })
+  await restarted.load()
+  await restarted.reconcileSent()
+  const after = (await restarted.load()).assignments.find(entry => entry.id === ticket.id)
+  assert.equal(after.status, 'sent', 'a ticket awaiting review is not marked done')
+  assert.equal(restarted.stageOf(after), 'awaiting-review')
+  await rm(dir, { recursive: true, force: true })
+})
+
 await check('a stopped ticket stays stopped and is not delivered by a late effect', async () => {
   const dir = await tempDir('bots-team-stop-')
   const store = new host.TeamStore(dir, () => {})
@@ -563,7 +640,7 @@ await check('a panel click dispatches directly, and cancel drops a proposal', as
   const dropped = await wirePost({ op: 'cancel', assignmentId: proposed.body.assignments[0].id })
   assert.equal(dropped.body.assignment.status, 'cancelled')
   const stale = await wirePost({ op: 'dispatch', assignmentId: dropped.body.assignment.id })
-  assert.equal(stale.status, 500)
+  assert.equal(stale.status, 409)
   assert.match(stale.body.error, /cancelled/u)
 })
 
@@ -576,7 +653,7 @@ await check('a failed delivery can be reopened and retried', async () => {
   const retried = await wirePost({ op: 'dispatch', assignmentId: id })
   assert.equal(retried.body.assignment.status, 'sent', 'the same record dispatches once the bot has a conversation')
   const bad = await wirePost({ op: 'retry', ticketId: id })
-  assert.equal(bad.status, 500)
+  assert.equal(bad.status, 409)
   assert.match(bad.body.error, /sent/u)
 })
 

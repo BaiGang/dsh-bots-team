@@ -53,8 +53,12 @@ leave the rest to the deployment:
   it over; a claim that cannot start is reverted to `queued` and queued as an
   effect.
 - `runEffects` is the pump: due effects run, failures back off up to a minute, and
-  success removes the record. `op: runEffects` exposes one pass for tests and for
-  a caller that wants to force it.
+  success removes the record. An effect whose ticket stopped waiting (cancelled,
+  finished, already delivered) is dropped instead of retried forever.
+  `op: runEffects` exposes one pass for tests and for a caller that wants to force it.
+- `acceptTrigger` never calls `dispatch` inside its own mutation: `mutate` queues
+  behind itself, so a nested call would wait for the outer one to finish. The
+  mutation returns a plan, and the dispatch or follow-up delivery runs after it.
 - The HTTP surface keeps `assignmentId` as an alias for `ticketId`, and answers
   carry both `ticket` and `assignment`, so the vocabulary can move without a
   breaking change for an older panel.
