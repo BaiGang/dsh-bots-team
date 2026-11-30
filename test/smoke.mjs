@@ -1043,6 +1043,15 @@ await check('registers a sidebar entry and a main panel under one id', async () 
   assert.equal(typeof sidebar.component, 'function')
   assert.equal(typeof main.options.inject, 'function')
   assert.equal(localeDict.botsTeam.zh.panel, '团队')
+  // A key missing from one dictionary renders as the raw key for those users.
+  const en = Object.keys(localeDict.botsTeam.en).sort()
+  const zh = Object.keys(localeDict.botsTeam.zh).sort()
+  assert.deepEqual(en, zh, 'both dictionaries carry the same keys')
+  const placeholders = (text) => [...String(text).matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
+  for (const key of en) {
+    assert.deepEqual(placeholders(localeDict.botsTeam.en[key]), placeholders(localeDict.botsTeam.zh[key]),
+      `the {n}-style placeholders in "${key}" match across languages`)
+  }
 })
 
 const controller = registrations.find(entry => entry.options.name === 'main').options.inject().controller

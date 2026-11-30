@@ -104,7 +104,6 @@ window.__ModuleLoader__.load({
       edit: '编辑',
       open: '打开完整对话',
       openHint: '在完整会话界面中打开这个机器人',
-      delete: '删除机器人',
       deleteConfirm: '从团队中移除这个机器人？它的文件夹和文件会保留在磁盘上。',
       cancel: '取消',
       save: '保存',
@@ -125,8 +124,6 @@ window.__ModuleLoader__.load({
       send: '发送',
       working: '工作中…',
       idle: '空闲',
-      folder: '文件夹',
-      session: '会话',
       notStarted: '未启动',
       loading: '正在载入团队…',
       failed: '团队加载失败',
@@ -134,8 +131,6 @@ window.__ModuleLoader__.load({
       sendFailed: '消息未发送',
       createFailed: '机器人创建失败',
       offline: '团队名册接口没有响应。这个面板需要 Host 插件，启用后请刷新页面。',
-      you: '你',
-      bot: '机器人',
       restart: '开始新对话',
       restartHint: '归档当前对话，下次在团队工作区里开一条新的。',
       restarted: '{name} 下次会开新对话',
@@ -171,9 +166,6 @@ window.__ModuleLoader__.load({
       dismissedMany: '已取消 {n} 条建议',
       noticePill: '{n} 条派单等你确认',
       noticePillOne: '1 条派单等你确认',
-      review: '查看',
-      pendingMany: '{n} 条待确认',
-      pendingOne: '1 条待确认',
     }
 
     /**
