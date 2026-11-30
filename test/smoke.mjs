@@ -16,6 +16,13 @@ import os from 'node:os'
 import path from 'node:path'
 
 const results = []
+/** Temp dirs to remove even when a check throws, so a failure leaves no litter. */
+const tempDirs = []
+const tempDir = async (prefix) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
 const check = async (name, run) => {
   try {
     await run()
@@ -110,10 +117,10 @@ const hostCtx = {
   sessions: { get: sessionId => (liveSessions.has(sessionId) ? { id: sessionId } : undefined) },
   sessionTitle: { rename: (session, title) => { titles.set(session.id, title); return { title } } },
 }
-const configDir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-wired-'))
+const configDir = await tempDir('bots-team-wired-')
 host.apply(hostCtx, { dataDir: configDir })
 
-const dataDir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-test-'))
+const dataDir = await tempDir('bots-team-test-')
 const store = new host.TeamStore(dataDir, () => {})
 
 /**
@@ -319,7 +326,7 @@ await check('a dispatch can only be claimed once, even when two clicks race', as
 })
 
 await check('a record that already finished is not moved again by a late waiter', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-terminal-'))
+  const dir = await tempDir('bots-team-terminal-')
   const store = new host.TeamStore(dir, () => {})
   await store.load()
   const [record] = await store.propose([{ botId: 'scout', task: '先取消，再迟到一个 done。' }], 'panel')
@@ -332,7 +339,7 @@ await check('a record that already finished is not moved again by a late waiter'
 })
 
 await check('restarting or removing a bot stops reporting its in-flight work', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-orphan-'))
+  const dir = await tempDir('bots-team-orphan-')
   const store = new host.TeamStore(dir, () => {})
   store.workspaces = { archiveSession: async () => {} }
   await store.load()
@@ -360,8 +367,29 @@ await check('restarting or removing a bot stops reporting its in-flight work', a
   await rm(dir, { recursive: true, force: true })
 })
 
+await check('a resumed session replaces its handle instead of leaking one', async () => {
+  const dir = await tempDir('bots-team-handle-')
+  const disposed = []
+  const store = new host.TeamStore(dir, () => {})
+  store.agents = {
+    resume: async ({ resumeSessionId }) => ({
+      session: { id: resumeSessionId },
+      dispose: () => disposed.push(resumeSessionId),
+    }),
+  }
+  await store.load()
+  await store.resume('sess-a')
+  await store.resume('sess-a')
+  assert.equal(disposed.length, 1, 'the previous handle is released on re-resume')
+  assert.equal(store.handles.size, 1, 'one handle per session')
+  store.releaseHandle('sess-a')
+  assert.equal(disposed.length, 2)
+  assert.equal(store.handles.size, 0)
+  await rm(dir, { recursive: true, force: true })
+})
+
 await check('one conversation cannot be bound to two bots', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-bindu-'))
+  const dir = await tempDir('bots-team-bindu-')
   const store = new host.TeamStore(dir, () => {})
   store.workspaces = { create: async () => undefined, list: () => [], delete: async () => false }
   store.sessions = { get: () => ({ id: 'sess-shared' }) }
@@ -409,7 +437,7 @@ await check('a binding cannot be pointed at an arbitrary folder', async () => {
 })
 
 await check('a record left in flight by a restart is settled on activation', async () => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-reconcile-'))
+  const dir = await tempDir('bots-team-reconcile-')
   const first = new host.TeamStore(dir, () => {})
   await first.load()
   const [record] = await first.propose([{ botId: 'forge', task: '半路断电。' }], 'chief')
@@ -559,7 +587,7 @@ await check('the same bot is not renamed twice', async () => {
   // Count the renames instead of relying on a throwing stub: the migration skips
   // organised bots entirely, so a throw would never be reached and the check
   // would pass even if every load renamed the conversation again.
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-rename-'))
+  const dir = await tempDir('bots-team-rename-')
   const first = new host.TeamStore(dir, () => {})
   first.workspaces = { create: async () => undefined, list: () => [], delete: async () => false }
   first.sessions = { get: () => ({ id: 'sess-counted' }) }
@@ -611,7 +639,7 @@ await check('a stale snapshot cannot resurrect a cleared binding', async () => {
   // Two instances over one file: the first one works from its cached state and
   // write from it; the second clears a binding. A later mutation on the first
   // must not bring the binding back.
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-stale-'))
+  const dir = await tempDir('bots-team-stale-')
   const stale = new host.TeamStore(dir, () => {})
   await stale.load()
   await stale.bind('scout', 'sess-old')
@@ -636,7 +664,7 @@ await check('a stale snapshot cannot resurrect a cleared binding', async () => {
 await check('a session binding survives a reload', async () => {
   // Regression: reloading used to rebuild each bot from defaults, which dropped
   // the bound Session and left a dispatched task with nowhere to go.
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-reload-'))
+  const dir = await tempDir('bots-team-reload-')
   const first = new host.TeamStore(dir, () => {})
   await first.load()
   await first.bind('scout', 'sess-persisted')
@@ -652,7 +680,7 @@ await check('a session binding survives a reload', async () => {
 
 await check('a corrupt roster is recovered from the backup, never silently wiped', async () => {
   const { writeFile, readFile } = await import('node:fs/promises')
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'bots-team-broken-'))
+  const dir = await tempDir('bots-team-broken-')
 
   // Half-written JSON with a good backup next to it: recover, do not re-seed.
   const store = new host.TeamStore(dir, () => {})
@@ -665,7 +693,7 @@ await check('a corrupt roster is recovered from the backup, never silently wiped
   assert.ok(recovered.bots.some(bot => bot.sessionId === 'sess-kept'), 'and the binding survived')
 
   // No backup either: refuse to load rather than overwrite the file with a seed.
-  const lonely = await mkdtemp(path.join(os.tmpdir(), 'bots-team-lonely-'))
+  const lonely = await tempDir('bots-team-lonely-')
   await writeFile(path.join(lonely, 'team.json'), '{not json', 'utf8')
   await assert.rejects(() => new host.TeamStore(lonely, () => {}).load(), /refusing to overwrite/u)
   assert.equal(await readFile(path.join(lonely, 'team.json'), 'utf8'), '{not json', 'the damaged file is left untouched')
@@ -1347,6 +1375,9 @@ await check('the panel can assign directly from a bot, creating its session firs
   assert.equal(controller.getSnapshot().assignDraft, '')
 })
 
+for (const dir of tempDirs) {
+  await rm(dir, { recursive: true, force: true }).catch(() => {})
+}
 await rm(dataDir, { recursive: true, force: true })
 await rm(configDir, { recursive: true, force: true })
 

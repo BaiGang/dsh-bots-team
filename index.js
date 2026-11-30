@@ -646,6 +646,11 @@ class TeamStore {
       }
       await this.write(state)
       return stored
+    }).then((stored) => {
+      // The archived conversation's agent has no owner left; release it so a
+      // restart does not accumulate one live agent per bot.
+      if (typeof sessionId === 'string' && sessionId !== '') this.releaseHandle(sessionId)
+      return stored
     })
   }
 
@@ -1078,11 +1083,25 @@ class TeamStore {
     const handle = await this.agents.resume({ resumeSessionId: sessionId })
     if (handle?.dispose !== undefined) {
       if (this.handles === undefined) this.handles = new Map()
+      // A resumed Session gets a fresh handle; the previous one owns the old
+      // driver and must be released or every resume leaks an agent.
+      this.releaseHandle(sessionId)
       this.handles.set(sessionId, handle)
     }
     const agent = handle?.agent ?? handle
     if (agent === undefined) throw new Error('resume returned no agent')
     return agent
+  }
+
+  /**
+   * Dispose the handle a Session was resumed through, if this store owns one.
+   * @param sessionId - session identity.
+   */
+  releaseHandle(sessionId) {
+    const handle = this.handles?.get(sessionId)
+    if (handle === undefined) return
+    this.handles.delete(sessionId)
+    try { handle.dispose?.() } catch (error) { this.warn(`bots-team: could not release a Session handle (${String(error?.message ?? error)})`) }
   }
 }
 
