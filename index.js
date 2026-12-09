@@ -1558,16 +1558,23 @@ class TeamStore {
  *
  * @param request - method, pathname, header lookup, and raw body text.
  * @param store - roster store.
+ * @param options - `admittedByHost` marks a request the Host's admission layer
+ * already settled, whose allowlist then replaces the local fence.
  * @returns status and JSON body.
  */
-async function dispatchRequest(request, store) {
+async function dispatchRequest(request, store, options = {}) {
   const route = request.pathname.slice(API_PREFIX.length) || '/state'
   const reply = (status, body) => ({ status, body })
   const header = name => request.header(name) ?? ''
   // A page on another site must not reach this roster, and a body is accepted
-  // only as JSON, so a plain form post cannot write.
-  const refused = admit(request)
-  if (refused !== undefined) return reply(refused.status, refused.body)
+  // only as JSON, so a plain form post cannot write. The Host's own admission
+  // layer is the stronger fence where a browser carrier mounts one, and a route
+  // it settled must not be second-guessed by this loopback check — the carrier
+  // may legitimately serve a declared trusted authority.
+  if (options.admittedByHost !== true) {
+    const refused = admit(request)
+    if (refused !== undefined) return reply(refused.status, refused.body)
+  }
   try {
     if (route === '/state' || route === '/state/') {
       if (request.method !== 'GET' && request.method !== 'HEAD') return reply(405, { ok: false, error: 'GET only' })
@@ -1708,12 +1715,47 @@ function admit(request) {
 }
 
 /**
+ * The Host's own admission decision for one request, when the composition mounts
+ * a browser carrier. The `connection` service owns the Host allowlist — which a
+ * DNS-rebinding page cannot forge — plus browser-session authentication, for
+ * every Host API route, and its decision is authoritative here.
+ *
+ * The service is resolved per request because a composition may mount it after
+ * this plugin activates. DSH 0.2.3 and later gate the route in the carrier
+ * itself — its `auth` policy — and pass the admitted Peer, instead of exposing
+ * this method, so an absent method is the normal case there, not a refusal.
+ * @param ctx - plugin context.
+ * @param request - the Node request whose headers are judged.
+ * @returns `undefined` when no carrier is mounted, `true` when the Host admits
+ * the request, or the status the Host refuses it with.
+ */
+function hostAdmission(ctx, request) {
+  let connection
+  try {
+    connection = Reflect.get(ctx ?? {}, 'connection')
+  } catch {
+    connection = undefined
+  }
+  if (typeof connection?.requestRejection !== 'function') return undefined
+  try {
+    // `requestRejection` answers undefined when the route may accept the request.
+    return connection.requestRejection({ headers: request.headers }) ?? true
+  } catch {
+    // An admission layer that throws must not leave the route open.
+    return 403
+  }
+}
+
+/**
  * Node handler for the whole API prefix.
  * @param req - incoming request.
  * @param res - server response.
  * @param store - roster store.
+ * @param ctx - plugin context, for the Host's admission layer.
+ * @param peer - the identity a DSH 0.2.3+ carrier admits before its handler
+ * runs; absent on 0.2.2, where `hostAdmission` asks the same question.
  */
-async function handle(req, res, store) {
+async function handle(req, res, store, ctx, peer) {
   const send = (status, payload) => {
     const text = JSON.stringify(payload)
     res.writeHead(status, {
@@ -1729,16 +1771,29 @@ async function handle(req, res, store) {
     pathname: new URL(req.url ?? '/', 'http://localhost').pathname,
     header: name => req.headers[name],
   }
-  // Refuse before draining a body we already know we will not accept.
-  const refused = admit(view)
-  if (refused !== undefined) {
-    send(refused.status, refused.body)
+  // Refuse before draining a body we already know we will not accept. The Host's
+  // admission layer settles the request where the carrier mounts one; the local
+  // fence is what a composition without a browser carrier gets instead.
+  const admitted = hostAdmission(ctx, req)
+  if (typeof admitted === 'number') {
+    send(admitted, { ok: false, error: 'not admitted' })
     req.resume?.()
     return
   }
+  // 0.2.3 and later gate the route in the carrier and hand its handler the Peer
+  // they admitted; a present Peer means that gate already ran.
+  const carrierAdmitted = admitted === true || peer !== undefined
+  if (!carrierAdmitted) {
+    const refused = admit(view)
+    if (refused !== undefined) {
+      send(refused.status, refused.body)
+      req.resume?.()
+      return
+    }
+  }
   try {
     const body = req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' ? await readBody(req) : ''
-    const { status, body: payload } = await dispatchRequest({ ...view, body }, store)
+    const { status, body: payload } = await dispatchRequest({ ...view, body }, store, { admittedByHost: carrierAdmitted })
     send(status, payload)
   } catch (error) {
     const message = String(error?.message ?? error)
@@ -2065,7 +2120,10 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
-    handler: (req, res) => handle(req, res, store),
+    // DSH 0.2.3 and later gate a route by default and read this policy; 0.2.2
+    // ignores the field, where `hostAdmission` applies the same fence itself.
+    auth: 'required',
+    handler: (req, res, peer) => handle(req, res, store, ctx, peer),
   }), 'bots-team: roster endpoint')
 
   // Durable effects: a delivery that could not start is retried on a timer until

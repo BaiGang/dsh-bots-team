@@ -3,6 +3,30 @@
 Every released version, newest first. The same notes live on the
 [releases page](https://github.com/BaiGang/dsh-bots-team/releases).
 
+## v2.0.5 — the API route asks the Host (2026-12-09)
+
+**The roster route now passes the Host's admission layer, so the 1.5.0 "no DSH access check" caveat is gone for good.**
+
+`/bots-team/api` was self-policed: the plugin refused a non-loopback `Host`, a
+cross-site `Sec-Fetch-Site`, and a cross-origin write on its own. That stopped a
+DNS-rebinding page, but the route never asked the Host — the `connection`
+service, which already owns the Host allowlist and browser-session
+authentication for every Host API route.
+
+- Every request now passes `connection.requestRejection()` first, and a 401 or
+  403 it returns is answered as-is. A carrier that throws fails closed instead of
+  leaving the route open.
+- Where the carrier admits a request, its allowlist is authoritative: the local
+  loopback fence stands down rather than second-guessing a declared trusted
+  authority. It still decides in a composition that mounts no carrier
+  (headless, CLI), and `dispatchRequest` keeps it as the transport-free default.
+- The registration declares `auth: 'required'`. DSH 0.2.3 and later read that
+  policy and gate the route in the carrier themselves, passing the admitted
+  `Peer` to the handler; 0.2.2 ignores the field and exposes
+  `requestRejection` instead. One build serves both.
+
+71 headless checks.
+
 ## v2.0.4 — locale parity is enforced (2026-11-30)
 
 **Locale parity is enforced, and the dead Chinese strings it found.**

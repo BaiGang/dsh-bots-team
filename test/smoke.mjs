@@ -169,6 +169,113 @@ await check('the wired route answers a real request pair', async () => {
   assert.ok(body.state.bots.length >= 3, 'the wired route seeds its own roster')
 })
 
+await check('the route declares the Host auth policy and defers to the Host admission layer', async () => {
+  assert.equal(routes[0].auth, 'required', '0.2.3+ gates a route by this policy; 0.2.2 ignores the field')
+
+  // A second instance whose composition mounts the browser carrier: the Host's
+  // decision settles the request before any store work, and it is authoritative
+  // — the local loopback fence is the fallback for compositions without one.
+  const dir = await tempDir('bots-team-admission-')
+  const localRoutes = []
+  const seen = []
+  const connection = {
+    verdict: 401,
+    requestRejection: (request) => {
+      seen.push(request.headers)
+      return connection.verdict === 'allow' ? undefined : connection.verdict
+    },
+  }
+  const localCtx = {
+    ...hostCtx,
+    webServer: { register: (route) => { localRoutes.push(route); return () => {} } },
+    tools: { register: () => () => {} },
+    systemPrompt: { section: () => () => {} },
+    connection,
+  }
+  host.apply(localCtx, { dataDir: dir })
+  const route = localRoutes[0]
+  assert.ok(route, 'the second instance registers its route')
+  assert.equal(route.auth, 'required')
+
+  const ask = async (headers) => {
+    const req = {
+      method: 'GET',
+      url: '/bots-team/api/state',
+      headers,
+      async *[Symbol.asyncIterator]() {},
+    }
+    const out = { status: undefined, body: undefined }
+    await route.handler(req, { writeHead: (status) => { out.status = status }, end: (text = '') => { out.body = text } })
+    return out
+  }
+
+  const refused = await ask({ host: '127.0.0.1:58595', cookie: 'dsh_session=stale' })
+  assert.equal(refused.status, 401, 'the Host refusal is answered as it was returned')
+  assert.equal(JSON.parse(refused.body).ok, false)
+  assert.equal(seen.at(-1)?.host, '127.0.0.1:58595', 'the Host judges the real request headers')
+
+  connection.verdict = 'allow'
+  const admitted = await ask({ host: '127.0.0.1:58595' })
+  assert.equal(admitted.status, 200, 'an admitted request reaches the roster')
+  assert.equal(JSON.parse(admitted.body).ok, true)
+
+  // A deployment authority the Host allows is not second-guessed by the local
+  // fence: the carrier owns the allowlist, this plugin only falls back to it.
+  const remote = await ask({ host: 'team.example:8080' })
+  assert.equal(remote.status, 200, 'the Host allowlist decides on a mounted carrier')
+
+  // A carrier that throws must refuse, never open the route.
+  connection.requestRejection = () => { throw new Error('carrier failed') }
+  const broken = await ask({ host: '127.0.0.1:58595' })
+  assert.equal(broken.status, 403, 'a broken admission layer fails closed')
+
+  // The fake registry is shared by every instance: drop only what this one
+  // added, so the checks that follow still see the first instance's workspace.
+  for (const workspace of workspaces.filter(item => item.path.startsWith(dir))) {
+    workspaces.splice(workspaces.indexOf(workspace), 1)
+  }
+  rm(dir, { recursive: true, force: true })
+})
+
+await check('a carrier that hands the handler a Peer has already admitted the request', async () => {
+  // DSH 0.2.3 removed `requestRejection` and gates the route in the carrier
+  // instead: the Peer its handler receives is the proof that gate ran, and the
+  // local fence must not override an authority the carrier already allowed.
+  const dir = await tempDir('bots-team-peer-')
+  const localRoutes = []
+  const localCtx = {
+    ...hostCtx,
+    webServer: { register: (route) => { localRoutes.push(route); return () => {} } },
+    tools: { register: () => () => {} },
+    systemPrompt: { section: () => () => {} },
+    connection: { admit: () => ({ peer: { id: 'unused' } }) },
+  }
+  host.apply(localCtx, { dataDir: dir })
+  const route = localRoutes[0]
+  const ask = async (headers, peer) => {
+    const req = {
+      method: 'GET',
+      url: '/bots-team/api/state',
+      headers,
+      async *[Symbol.asyncIterator]() {},
+    }
+    const out = { status: undefined, body: undefined }
+    await route.handler(req, { writeHead: (status) => { out.status = status }, end: (text = '') => { out.body = text } }, peer)
+    return out
+  }
+
+  assert.equal((await ask({ host: '127.0.0.1:58595' })).status, 200, 'no method and no Peer: the local fence admits loopback')
+  assert.equal((await ask({ host: 'team.example:8080' })).status, 403, 'no method and no Peer: the local fence refuses the rest')
+  const admitted = await ask({ host: 'team.example:8080' }, { id: 'peer-1' })
+  assert.equal(admitted.status, 200, 'the carrier gated it, so the plugin does not gate it again')
+  assert.equal(JSON.parse(admitted.body).ok, true)
+
+  for (const workspace of workspaces.filter(item => item.path.startsWith(dir))) {
+    workspaces.splice(workspaces.indexOf(workspace), 1)
+  }
+  rm(dir, { recursive: true, force: true })
+})
+
 /**
  * Speak to the route the Host actually serves, so the tool checks and the HTTP
  * checks drive one roster instead of two.
@@ -756,8 +863,11 @@ await check('unattended mode widens delivery to every caller', async () => {
   assert.equal(run.mode, 'unattended', 'a stranger delivers when the profile is unattended')
   assert.equal(run.assignments.length, 1)
   assert.equal(run.assignments[0].error !== '', true, 'the delivery still reports that the bot has no conversation')
-  // The fake registry is shared by every instance; leave it as the other checks expect.
-  workspaces.splice(workspaceCount)
+  // The fake registry is shared by every instance: drop only what this one
+  // added, so the checks that follow still see the first instance's workspace.
+  for (const workspace of workspaces.filter(item => item.path.startsWith(dir))) {
+    workspaces.splice(workspaces.indexOf(workspace), 1)
+  }
   rm(dir, { recursive: true, force: true })
 })
 

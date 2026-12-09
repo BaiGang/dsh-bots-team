@@ -143,11 +143,14 @@ session are left alone, so a removal is recoverable.
 
 ## Limits
 
-- The panel talks to the host backend over a loopback HTTP endpoint
-  (`/bots-team/api`). It answers same-origin browser requests on the machine that
-  runs DSH; a page served from another origin is refused. A desktop shell that
-  loads the client from `file://` cannot reach it, so the panel reports that the
-  roster endpoint did not answer.
+- The panel talks to the host backend over an HTTP endpoint (`/bots-team/api`).
+  Every request passes the Host's own admission layer first — the Host allowlist
+  plus browser-session authentication that DSH applies to its API routes — and a
+  refusal is answered as it came back. Where a composition mounts no browser
+  carrier, a loopback plus same-origin fence stands in its place, so a page
+  served from another origin is still refused. A desktop shell that loads the
+  client from `file://` cannot reach the endpoint at all, so the panel reports
+  that the roster endpoint did not answer.
 - The roster is shared by every session in the profile; bots are not per-project.
 - A bot owns one conversation. **Start a new conversation** in the editor archives
   it and opens a fresh one; forking the conversation is still done from the session
